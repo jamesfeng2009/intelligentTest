@@ -1,0 +1,14 @@
+# 业务 NodePort 入口（NodePort 具体值由 overlay 按环境指定：eu=30083 / cn=30084）
+# 注意：30080(argocd-server)/30081(demo-app)/30082(webhook-adapter) 已占用，勿分配
+apiVersion: v1
+kind: Service
+metadata:
+  name: intelligent-test
+  namespace: intelligent-test
+spec:
+  type: NodePort
+  selector:
+    app: intelligent-test
+  ports:
+    - port: 80
+      targetPort: 8000

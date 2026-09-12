@@ -1,0 +1,17 @@
+# 国内版调度亲和：腾讯云 Worker 节点（替换 base 的 region=eu）
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: intelligent-test
+spec:
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud
+                    operator: In
+                    values:
+                      - tencent

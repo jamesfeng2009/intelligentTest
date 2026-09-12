@@ -25,15 +25,7 @@ spec:
       labels:
         app: itest-postgres
     spec:
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: region
-                    operator: In
-                    values:
-                      - eu # 与应用同节点，避免跨地域 DB 延迟
+      # 节点亲和由 overlay 按环境注入（与同环境应用同节点，避免跨地域 DB 延迟）
       containers:
         - name: postgres
           # pgvector 官方镜像：自带 vector 扩展（应用启动时 CREATE EXTENSION IF NOT EXISTS）

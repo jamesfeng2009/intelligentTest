@@ -1,6 +1,5 @@
-# AI 测试智能体平台：单副本，强制调度法兰克福（region=eu）
-# PostgreSQL 生产存储（DATABASE_URL → 同 namespace 的 postgres Service + pgvector）
-# /app/data 仍挂 PVC（本地文件兜底），Recreate 避免 RWO 卷双挂
+# AI 测试智能体平台：单副本，PostgreSQL 生产存储（DATABASE_URL → 同 namespace postgres Service）
+# base 通用清单：调度亲和与 NodePort 由 overlays/eu、overlays/cn 按环境 patch
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,15 +17,7 @@ spec:
       labels:
         app: intelligent-test
     spec:
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: region
-                    operator: In
-                    values:
-                      - eu
+      # 节点亲和由 overlay 按环境注入（eu: region=eu / cn: cloud=tencent）
       imagePullSecrets:
         - name: acr-pull-secret # 手工创建（不入 Git）
       initContainers:

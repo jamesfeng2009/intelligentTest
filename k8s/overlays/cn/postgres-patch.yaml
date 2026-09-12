@@ -1,0 +1,17 @@
+# 国内版 PostgreSQL 亲和：与应用同节点（腾讯云）
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: cloud
+                    operator: In
+                    values:
+                      - tencent

@@ -82,4 +82,19 @@ def storage_get(key: str):
 
 # 前端静态托管（12 页面 SPA）
 if FRONTEND_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+    _static = StaticFiles(directory=str(FRONTEND_DIR), html=True)
+
+    # 跨境/弱网优化：静态资源带缓存头（文件名无 hash，1 天足够）；
+    # HTML 入口不缓存，保证发版后立即生效
+    @app.middleware("http")
+    async def _static_cache_header(request, call_next):
+        response = await call_next(request)
+        if request.scope.get("route") is None:  # StaticFiles 挂载不走 route，命中即静态
+            path = request.url.path
+            if path.startswith("/assets/"):
+                response.headers["Cache-Control"] = "public, max-age=86400"
+            elif "." not in path.rsplit("/", 1)[-1] or path == "/" or path.endswith(".html"):
+                response.headers["Cache-Control"] = "no-cache"
+        return response
+
+    app.mount("/", _static, name="frontend")

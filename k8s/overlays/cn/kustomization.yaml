@@ -1,0 +1,24 @@
+# 国内版 overlay：部署到腾讯云 Worker（cloud=tencent）
+# 复用 k8s/base 通用清单（tag 由 CI 改 base 自动继承，CI 零改动）
+# 资源与 eu 版同名，但隔离在独立 namespace（intelligent-test-cn），数据/PV 完全独立
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: intelligent-test-cn
+resources:
+  - ../../base
+  - namespace.yaml
+patches:
+  # 调度亲和：eu(region=eu) → 腾讯云(cloud=tencent)
+  - path: deployment-patch.yaml
+    target:
+      kind: Deployment
+      name: intelligent-test
+  - path: postgres-patch.yaml
+    target:
+      kind: StatefulSet
+      name: postgres
+  # NodePort：30083(eu) → 30084(cn)
+  - path: service-patch.yaml
+    target:
+      kind: Service
+      name: intelligent-test

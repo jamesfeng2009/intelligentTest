@@ -1,0 +1,21 @@
+# 海外版 overlay：部署到阿里云法兰克福 Worker（region=eu）
+# 访问：http://8.209.89.31:30083
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: intelligent-test
+resources:
+  - ../../base
+  - namespace.yaml
+patches:
+  - path: deployment-patch.yaml
+    target:
+      kind: Deployment
+      name: intelligent-test
+  - path: service-patch.yaml
+    target:
+      kind: Service
+      name: intelligent-test
+  - path: postgres-patch.yaml
+    target:
+      kind: StatefulSet
+      name: postgres

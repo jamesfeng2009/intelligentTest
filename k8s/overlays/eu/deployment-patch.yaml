@@ -1,0 +1,17 @@
+# 海外版调度亲和：阿里云法兰克福节点
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: intelligent-test
+spec:
+  template:
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: region
+                    operator: In
+                    values:
+                      - eu
