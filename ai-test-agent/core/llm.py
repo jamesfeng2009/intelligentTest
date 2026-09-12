@@ -608,7 +608,7 @@ def test_{name}_boundary():
         return f"（mock 模式）收到请求：{user[:80]}…"
 
 
-def create_llm(role: str = "main") -> BaseLLM:
+def create_llm(role: str = "main", api_key_override: str | None = None) -> BaseLLM:
     """创建 LLM 实例。
 
     role="main"   -> A 模型：需求解析 / 用例生成 / 执行类 Agent
@@ -616,6 +616,10 @@ def create_llm(role: str = "main") -> BaseLLM:
 
     双模型设计（A 生成 / B 评审）：B 与 A 解耦，避免"自产自审"的同源偏见；
     未配置任何 Key 时进入 mock 模式（确定性生成，全流程可跑通）。
+
+    api_key_override：任务级用户自填 Key（前端弹窗传入，不入库）。
+    提供时主模型改用该 Key（base_url/model 仍取环境配置），
+    不占用部署方 AI_TEST_LLM_API_KEY 额度；为空/未提供则回退环境配置。
     """
     s = get_settings()
 
@@ -626,13 +630,19 @@ def create_llm(role: str = "main") -> BaseLLM:
                 base_url=s.review_base_url, api_key=s.review_api_key, model=s.review_model,
                 timeout=s.review_timeout, max_retries=s.review_max_retries, temperature=s.review_temperature,
             )
-        if s.llm_available:
+        if s.llm_available or api_key_override:
             logger.warning("未配置 AI_TEST_REVIEW_*（B 模型），评审回退到主模型 %s（A/B 同模型）", s.llm_model)
         else:
             logger.warning("未配置任何 API Key，评审进入 mock 模式")
         # 回退：主模型或 mock
         role = "main"
 
+    if api_key_override:
+        logger.info("使用用户自填 Key 调用主模型: %s @ %s", s.llm_model, s.llm_base_url)
+        return OpenAICompatibleLLM(
+            base_url=s.llm_base_url, api_key=api_key_override, model=s.llm_model,
+            timeout=s.llm_timeout, max_retries=s.llm_max_retries, temperature=s.llm_temperature,
+        )
     if s.llm_available:
         logger.info("使用真实 LLM: %s @ %s", s.llm_model, s.llm_base_url)
         return OpenAICompatibleLLM(

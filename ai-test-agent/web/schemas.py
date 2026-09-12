@@ -54,6 +54,7 @@ class TaskIn(BaseModel):
     requirement: str = ""
     scope: list[str] = ["api", "ui", "whitebox", "functional", "security"]
     meta: dict[str, Any] = Field(default_factory=dict)  # base_url/base_commit/target_commit/repo_path/ui_url
+    llm_api_key: str | None = None  # 用户自填 LLM Key（仅本次任务生效，不入库）
 
 
 class TaskOut(BaseModel):

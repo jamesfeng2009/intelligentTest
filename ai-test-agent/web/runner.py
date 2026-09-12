@@ -99,8 +99,11 @@ def _stop(proc: subprocess.Popen | None) -> None:
             pass
 
 
-def run_task(requirement: str, task_type: str, meta: dict | None = None) -> dict:
-    """同步执行一个任务，返回统一结果 dict。被 queue worker 在独立线程中调用。"""
+def run_task(requirement: str, task_type: str, meta: dict | None = None,
+             llm_api_key: str | None = None) -> dict:
+    """同步执行一个任务，返回统一结果 dict。被 queue worker 在独立线程中调用。
+
+    llm_api_key：用户自填 Key（前端弹窗传入，不入库），非空时覆盖默认 Key。"""
     from core.llm import create_llm
     from core.models import TestPlan, TestTask
     from harness.artifacts import ArtifactManager
@@ -140,7 +143,7 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None) -> dict
             out = Orchestrator(auto_approve=True).run(task)
             return _normalize_orchestrator_out(out, task)
         else:
-            llm = create_llm()
+            llm = create_llm(api_key_override=llm_api_key)
             artifacts = ArtifactManager(task.task_id)
             plan = TestPlan(scope=plan_spec["scope"], strategy=plan_spec["strategy"],
                             risk_points=plan_spec["risk_points"], scenarios=[], estimates={})
@@ -161,7 +164,7 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None) -> dict
 
                 endpoints = parse_openapi(meta.get("openapi_path") or str(PROJECT / "examples" / "openapi_demo.yaml"))
                 gen = FunctionalTester(llm, artifacts).run(task, plan)
-                review_llm = create_llm(role="review")   # B 模型
+                review_llm = create_llm(role="review", api_key_override=llm_api_key)   # B 模型
                 rev = FunctionalReviewer(review_llm, artifacts, generator_llm=llm).run(task, plan, gen["cases"], endpoints)
                 result = {"summary": f"{gen['summary']}；{rev['summary']}", "results": [],
                           "cases": gen["cases"], "review": rev, "features": gen.get("features", [])}

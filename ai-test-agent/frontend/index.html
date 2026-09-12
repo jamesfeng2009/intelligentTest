@@ -43,9 +43,24 @@
     </div>
   </aside>
   <main class="main">
-    <header class="topbar"><h1 id="page-title">工作台</h1><div id="topbar-right"><button class="btn ghost small logout-mb" onclick="App.logout()">退出</button></div></header>
+    <header class="topbar"><h1 id="page-title">工作台</h1><div id="topbar-right"><button class="btn ghost small" onclick="App.openLLMKey()" title="用自己的 LLM API Key 测试，不消耗部署方额度">LLM Key</button><button class="btn ghost small logout-mb" onclick="App.logout()">退出</button></div></header>
     <div id="content" class="content"></div>
   </main>
+</div>
+
+<!-- LLM API Key 弹窗（用户自填 Key，仅存本浏览器 localStorage，不入库） -->
+<div id="llmkey-mask" class="modal-mask" style="display:none" onclick="if(event.target===this)App.closeLLMKey()">
+  <div class="modal-card">
+    <h3>设置 LLM API Key</h3>
+    <p class="hint" style="margin:6px 0 12px">填写你自己的 API Key（OpenAI 兼容），后续测试任务将使用你的 Key 计费，<b>不消耗部署方额度</b>。留空则使用系统配置的 Key。</p>
+    <input id="llmkey-input" class="ipt" type="password" placeholder="sk-…" autocomplete="off">
+    <div id="llmkey-msg" class="login-msg"></div>
+    <div style="display:flex;gap:10px;margin-top:14px">
+      <button class="btn primary" style="flex:1" onclick="App.saveLLMKey()">保存</button>
+      <button class="btn ghost" onclick="App.clearLLMKey()">清除</button>
+      <button class="btn ghost" onclick="App.closeLLMKey()">关闭</button>
+    </div>
+  </div>
 </div>
 
 <script src="assets/app.js"></script>

@@ -29,8 +29,8 @@ def create_task(body: TaskIn, db: Session = Depends(get_session),
     db.add(t)
     db.commit()
     db.refresh(t)
-    # 入队执行（返回后异步跑，前端轮询状态）
-    queue.enqueue(t.id)
+    # 入队执行（返回后异步跑，前端轮询状态）；用户自填 Key 仅随任务传递，不入库
+    queue.enqueue(t.id, llm_api_key=body.llm_api_key)
     return t
 
 
@@ -55,7 +55,7 @@ def get_task(task_id: int, db: Session = Depends(get_session),
 
 
 @router.post("/tasks/{task_id}/retry", response_model=TaskOut)
-def retry_task(task_id: int, db: Session = Depends(get_session),
+def retry_task(task_id: int, body: dict | None = None, db: Session = Depends(get_session),
                user: dict = Depends(require_role("task", "w"))):
     t = db.get(Task, task_id)
     if t is None:
@@ -65,7 +65,8 @@ def retry_task(task_id: int, db: Session = Depends(get_session),
     t.result = {}
     t.review_status = "none"
     db.commit()
-    queue.enqueue(t.id)
+    key = (body or {}).get("llm_api_key") if isinstance(body, dict) else None
+    queue.enqueue(t.id, llm_api_key=key)
     return t
 
 

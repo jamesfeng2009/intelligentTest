@@ -110,6 +110,11 @@ tr:hover td { background:#f8fafc; }
 /* 移动端退出按钮（默认隐藏，移动端显示） */
 .logout-mb { display:none; }
 
+/* LLM API Key 弹窗 */
+.modal-mask { position:fixed; inset:0; background:rgba(15,23,42,.55); display:flex; align-items:center; justify-content:center; z-index:200; padding:20px; }
+.modal-card { background:#fff; border-radius:14px; padding:24px; width:100%; max-width:420px; box-shadow:0 20px 60px rgba(0,0,0,.3); }
+.modal-card h3 { font-size:16px; color:#111827; }
+
 /* ===== 移动端适配（≤768px）===== */
 @media (max-width:768px) {
   /* 布局：侧边栏变顶部横条 + 菜单横向滚动 */
@@ -149,6 +154,9 @@ tr:hover td { background:#f8fafc; }
   .step { flex:1 0 auto; padding:8px; font-size:12px; }
   .tabs { overflow-x:auto; }
   .tab { white-space:nowrap; padding:8px 12px; }
+
+  /* 表单输入 ≥16px，避免 iOS Safari 聚焦自动缩放 */
+  .ipt, .form-row textarea, .form-row select { font-size:16px; }
 
   /* kv 键宽收窄 */
   .kv .k { width:96px; }

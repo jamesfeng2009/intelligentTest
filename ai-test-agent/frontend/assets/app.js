@@ -40,6 +40,28 @@ const App = {
     document.getElementById('login-view').style.display = 'flex';
   },
 
+  /* ============ LLM API Key（用户自填，仅存本浏览器）============ */
+  llmKey() { return localStorage.getItem('at_llm_key') || ''; },
+  openLLMKey() {
+    document.getElementById('llmkey-input').value = this.llmKey();
+    document.getElementById('llmkey-msg').textContent = '';
+    document.getElementById('llmkey-mask').style.display = 'flex';
+  },
+  closeLLMKey() { document.getElementById('llmkey-mask').style.display = 'none'; },
+  saveLLMKey() {
+    const v = document.getElementById('llmkey-input').value.trim();
+    if (!v) { document.getElementById('llmkey-msg').textContent = '请输入 Key；或点「清除」使用系统配置'; return; }
+    localStorage.setItem('at_llm_key', v);
+    document.getElementById('llmkey-msg').textContent = '已保存，之后的测试将使用你的 Key（仅存本浏览器）';
+    setTimeout(() => this.closeLLMKey(), 900);
+  },
+  clearLLMKey() {
+    localStorage.removeItem('at_llm_key');
+    document.getElementById('llmkey-input').value = '';
+    document.getElementById('llmkey-msg').textContent = '已清除，测试将使用系统配置的 Key';
+    setTimeout(() => this.closeLLMKey(), 900);
+  },
+
   boot() {
     this.api('/api/auth/me').then(me => { this.user = me; document.getElementById('me-box').textContent = me.username + ' · ' + me.role; });
     window.addEventListener('hashchange', () => this.route());
@@ -264,6 +286,7 @@ const App = {
       requirement: document.getElementById('tw-req').value.trim(),
       scope,
       meta: {},
+      llm_api_key: this.llmKey() || null,
     };
     const btn = event.target; btn.disabled = true; btn.textContent = '已提交…';
     try {
@@ -396,7 +419,7 @@ const App = {
         <div class="card"><h3>执行报告</h3><table><thead><tr><th>报告ID</th><th>类型</th><th>通过率</th><th>百分比</th><th>操作</th></tr></thead><tbody>${reportRows}</tbody></table></div>`;
     } catch (e) { el.innerHTML = `<div class="alert">${this.esc(e.message)}</div>`; }
   },
-  async retryTask(id) { await this.api('/api/tasks/' + id + '/retry', { method:'POST' }); location.reload(); },
+  async retryTask(id) { await this.api('/api/tasks/' + id + '/retry', { method:'POST', body:JSON.stringify({ llm_api_key: this.llmKey() || null }) }); location.reload(); },
 
   /* ============ 报告列表 ============ */
   async renderReports(el) {
