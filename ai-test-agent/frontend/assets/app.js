@@ -114,16 +114,26 @@ const App = {
           <a class="btn ghost" href="#/reports">全部报告</a>
         </div></div>`;
       const rpts = reports||[];
-      if (rpts.length && window.echarts) {
+      if (rpts.length) {
         const elc = document.getElementById('trend-chart');
-        const old = echarts.getInstanceByDom(elc);
-        if (old) old.dispose();
-        const c = echarts.init(elc);
-        c.setOption({
-          tooltip: { trigger:'axis' }, grid:{ left:40,right:16,top:24,bottom:28 },
-          xAxis:{ type:'category', data:rpts.map(r=>'#'+r.task_id) },
-          yAxis:{ type:'value', max:100 }, series:[{ type:'line', smooth:true, data:rpts.map(r=>r.passed_rate), areaStyle:{opacity:.15}, itemStyle:{color:'#0f766e'} }],
-        });
+        const draw = () => {
+          if (!window.echarts || !elc || !document.body.contains(elc)) return;
+          const old = echarts.getInstanceByDom(elc);
+          if (old) old.dispose();
+          const c = echarts.init(elc);
+          c.setOption({
+            tooltip: { trigger:'axis' }, grid:{ left:40,right:16,top:24,bottom:28 },
+            xAxis:{ type:'category', data:rpts.map(r=>'#'+r.task_id) },
+            yAxis:{ type:'value', max:100 }, series:[{ type:'line', smooth:true, data:rpts.map(r=>r.passed_rate), areaStyle:{opacity:.15}, itemStyle:{color:'#0f766e'} }],
+          });
+        };
+        if (window.echarts) draw();
+        else {
+          const s = document.createElement('script');
+          s.src = 'assets/echarts.min.js';
+          s.onload = draw;
+          document.body.appendChild(s);
+        }
       }
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
