@@ -1,0 +1,9 @@
+# 构建上下文排除：运行时数据与本地缓存不入镜像
+data/
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+.git/

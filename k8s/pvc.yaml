@@ -1,0 +1,14 @@
+# SQLite 持久化：K3s local-path 本地存储（法兰克福节点盘）
+# 注意：local-path 卷与节点绑定，pod 固定在持有该卷的节点（与 region=eu 亲和一致）
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: itest-data
+  namespace: intelligent-test
+spec:
+  storageClassName: local-path
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
