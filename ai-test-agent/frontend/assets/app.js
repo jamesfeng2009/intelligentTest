@@ -43,6 +43,13 @@ const App = {
   boot() {
     this.api('/api/auth/me').then(me => { this.user = me; document.getElementById('me-box').textContent = me.username + ' · ' + me.role; });
     window.addEventListener('hashchange', () => this.route());
+    window.addEventListener('resize', () => {
+      if (!window.echarts) return;
+      document.querySelectorAll('.echart-box').forEach(el => {
+        const c = echarts.getInstanceByDom(el);
+        if (c) c.resize();
+      });
+    });
     this.route();
   },
 
@@ -108,7 +115,10 @@ const App = {
         </div></div>`;
       const rpts = reports||[];
       if (rpts.length && window.echarts) {
-        const c = echarts.init(document.getElementById('trend-chart'));
+        const elc = document.getElementById('trend-chart');
+        const old = echarts.getInstanceByDom(elc);
+        if (old) old.dispose();
+        const c = echarts.init(elc);
         c.setOption({
           tooltip: { trigger:'axis' }, grid:{ left:40,right:16,top:24,bottom:28 },
           xAxis:{ type:'category', data:rpts.map(r=>'#'+r.task_id) },

@@ -106,3 +106,50 @@ tr:hover td { background:#f8fafc; }
 .kv { display:flex; margin-bottom:6px; font-size:13px; }
 .kv .k { color:#64748b; width:110px; flex-shrink:0; }
 .kv .v { color:#334155; word-break:break-all; }
+
+/* 移动端退出按钮（默认隐藏，移动端显示） */
+.logout-mb { display:none; }
+
+/* ===== 移动端适配（≤768px）===== */
+@media (max-width:768px) {
+  /* 布局：侧边栏变顶部横条 + 菜单横向滚动 */
+  .sidebar { width:100%; height:auto; align-self:flex-start; position:fixed; top:0; left:0; right:0; flex-direction:row; align-items:center; z-index:100; }
+  .brand { padding:10px 12px; font-size:15px; border-bottom:none; white-space:nowrap; }
+  #menu { display:flex; overflow-x:auto; flex:1; padding:0; scrollbar-width:none; }
+  #menu::-webkit-scrollbar { display:none; }
+  .menu-item { padding:13px 12px; border-left:none; border-bottom:2px solid transparent; white-space:nowrap; font-size:13px; }
+  .menu-item:hover { background:#1e293b; }
+  .menu-item.active { border-bottom-color:#14b8a6; }
+  .sidebar-foot { display:none; }
+  .main { margin-left:0; padding-top:46px; }
+
+  /* 顶栏与内容区 */
+  .topbar { padding:12px 16px; }
+  #page-title { font-size:17px; }
+  .content { padding:16px; }
+  .logout-mb { display:inline-block; }
+
+  /* 登录页 */
+  .login-wrap { padding:20px; }
+  .login-card { width:100%; max-width:400px; padding:32px 24px; }
+
+  /* 网格全部单列 */
+  .grid.cols-2, .grid.cols-3, .grid.cols-4 { grid-template-columns:1fr; }
+
+  /* 表格横向滚动，避免挤压换行 */
+  table { display:block; overflow-x:auto; white-space:nowrap; }
+  th, td { padding:9px 12px; }
+
+  /* 图表高度 */
+  .echart-box { height:240px; }
+  .echart-box.sm { height:200px; }
+
+  /* 步骤条 / Tabs 横向滚动 */
+  .steps { overflow-x:auto; }
+  .step { flex:1 0 auto; padding:8px; font-size:12px; }
+  .tabs { overflow-x:auto; }
+  .tab { white-space:nowrap; padding:8px 12px; }
+
+  /* kv 键宽收窄 */
+  .kv .k { width:96px; }
+}
