@@ -1,5 +1,7 @@
 # 文档说明（按要求 .md 一律不提交）
 *.md
+# 例外：prompts/*.md 是 LLM 编排的运行时模板资源（代码读取，非文档），必须入库
+!ai-test-agent/prompts/*.md
 
 # Python
 __pycache__/
