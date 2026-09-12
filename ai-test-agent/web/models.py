@@ -47,7 +47,7 @@ class Repository(Base):
     __tablename__ = "repositories"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(128))
     url: Mapped[str] = mapped_column(String(512), default="")
     local_path: Mapped[str] = mapped_column(String(512), default="")  # 本地白盒分析路径
@@ -65,8 +65,8 @@ class Task(Base):
     __tablename__ = "tasks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
-    repo_id: Mapped[int | None] = mapped_column(ForeignKey("repositories.id"), nullable=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    repo_id: Mapped[int | None] = mapped_column(ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True)
     title: Mapped[str] = mapped_column(String(200))
     task_type: Mapped[str] = mapped_column(String(32), index=True)  # api/ui/whitebox/orchestrator
     requirement: Mapped[str] = mapped_column(Text, default="")
@@ -92,7 +92,7 @@ class Report(Base):
     __tablename__ = "reports"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id"), index=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), index=True)
     report_type: Mapped[str] = mapped_column(String(32))  # api/ui/whitebox/orchestrator
     summary: Mapped[str] = mapped_column(Text, default="")
     passed: Mapped[int] = mapped_column(Integer, default=0)
@@ -111,7 +111,7 @@ class KnowledgeDoc(Base):
     __tablename__ = "knowledge_docs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     doc_type: Mapped[str] = mapped_column(String(32), index=True)  # prd/api/cases/defects/checklist
     name: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(32), default="processing")  # processing/ready/failed
@@ -126,7 +126,7 @@ class KnowledgeChunk(Base):
     __tablename__ = "knowledge_chunks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    doc_id: Mapped[int] = mapped_column(ForeignKey("knowledge_docs.id"), index=True)
+    doc_id: Mapped[int] = mapped_column(ForeignKey("knowledge_docs.id", ondelete="CASCADE"), index=True)
     seq: Mapped[int] = mapped_column(Integer, default=0)
     content: Mapped[str] = mapped_column(Text)
     vector: Mapped[list] = mapped_column(JSON, default=list)  # embedding 向量（本地 TF-IDF 或模型向量）
@@ -157,8 +157,8 @@ class ReviewTask(Base):
     __tablename__ = "review_tasks"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id"), nullable=True)
-    sample_id: Mapped[int | None] = mapped_column(ForeignKey("eval_samples.id"), nullable=True)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=True)
+    sample_id: Mapped[int | None] = mapped_column(ForeignKey("eval_samples.id", ondelete="CASCADE"), nullable=True)
     kind: Mapped[str] = mapped_column(String(32), default="report")  # report/sample
     assignee: Mapped[str] = mapped_column(String(64), default="qa")
     status: Mapped[str] = mapped_column(String(32), default="pending")  # pending/reviewed
@@ -185,7 +185,7 @@ class MetricSnapshot(Base):
     __tablename__ = "metric_snapshots"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"), index=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(64), index=True)  # 覆盖率/采纳率/回归时长/问题发现率/缺陷逃逸率/闭环效率
     value: Mapped[float] = mapped_column(Float, default=0.0)
     unit: Mapped[str] = mapped_column(String(16), default="%")
@@ -210,7 +210,7 @@ class TriggerRule(Base):
     __tablename__ = "trigger_rules"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    repo_id: Mapped[int] = mapped_column(ForeignKey("repositories.id"), index=True)
+    repo_id: Mapped[int] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"), index=True)
     trigger_type: Mapped[str] = mapped_column(String(32))  # pr/merge/cron
     pattern: Mapped[str] = mapped_column(String(256), default="*")  # 分支/路径/时间
     actions: Mapped[list] = mapped_column(JSON, default=list)  # ["whitebox","api"]

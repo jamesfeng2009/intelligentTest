@@ -29,3 +29,4 @@ data/
 
 # 独立示例仓库（白盒 demo 自带 git 历史）
 ai-test-agent/examples/whitebox_demo/
+ai-test-agent/frontend/_backup/

@@ -12,3 +12,5 @@ uvicorn>=0.29
 # Web 平台存储层（T36/T37/T39）
 sqlalchemy>=2.0
 minio>=7.2
+# PostgreSQL 生产数据库驱动（DATABASE_URL 指向 PG 时必需）
+psycopg[binary]>=3.1

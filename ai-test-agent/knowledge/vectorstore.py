@@ -14,6 +14,8 @@ import os
 from dataclasses import dataclass
 from typing import Protocol
 
+from sqlalchemy import text
+
 
 @dataclass
 class VectorHit:
@@ -138,19 +140,28 @@ class ChromaVectorStore:
         self._collection.upsert(ids=[str(chunk_id)], embeddings=[vector], metadatas=[meta])
 
     def rebuild(self, db) -> None:
-        """从 DB 回填全量子块向量（切换后端后调用一次）。"""
+        """从 DB 回填全量子块向量（切换后端后调用一次）。
+
+        用当前固化词表重新计算向量，与 PgVectorStore.rebuild 口径一致。
+        """
+        from knowledge.chunking import tokenize
+        from knowledge.embeddings import TfidfEmbedder, create_embedder
         from sqlalchemy import select
 
         from web.models import KnowledgeChunk, KnowledgeDoc
 
         rows = db.execute(
-            select(KnowledgeChunk.id, KnowledgeChunk.vector, KnowledgeChunk.doc_type,
+            select(KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.doc_type,
                    KnowledgeDoc.project_id)
             .join(KnowledgeDoc, KnowledgeDoc.id == KnowledgeChunk.doc_id)
             .where(KnowledgeChunk.is_parent.is_(False))
         ).all()
+        embedder = create_embedder()
+        if isinstance(embedder, TfidfEmbedder) and not embedder._fitted and rows:
+            embedder.fit([tokenize(r[1]) for r in rows])
+        vectors = embedder.embed([r[1] for r in rows]) if rows else []
         ids, vecs, metas = [], [], []
-        for cid, vec, dtype, pid in rows:
+        for (cid, _content, dtype, pid), vec in zip(rows, vectors):
             if vec:
                 ids.append(str(cid)); vecs.append(vec)
                 metas.append({"project_id": pid, "doc_type": dtype or ""})
@@ -161,39 +172,122 @@ class ChromaVectorStore:
 class PgVectorStore:
     """pgvector 后端（生产）：需 DATABASE_URL 指向 PostgreSQL 且启用 pgvector 扩展。
 
-    未在本地环境验证（无 PG 实例）；接口与 Chroma 一致，接入时创建
-    vector_entries(chunk_id bigint PK, vector vector, project_id int, doc_type text) 表即可。
+    向量索引表 vector_entries 由 web/db.init_db 自动创建
+    （chunk_id bigint PK, vector vector, project_id int, doc_type text）；
+    维度不固定，兼容本地 TF-IDF（词表随语料变化）与真实 embedding 模型。
+    余弦相似度 = 1 - (vector <=> query)，检索与 Chroma/db 后端保持同一 0.05 阈值口径。
     """
 
     name = "pgvector"
 
     def __init__(self, db) -> None:
         self._db = db
-        db.execute("SELECT 1")  # 触发连接校验，失败即抛错（上层捕获降级）
+        if not _is_postgres(db):
+            raise RuntimeError("PgVectorStore 仅支持 PostgreSQL 连接（当前非 PG）")
+        db.execute(text("SELECT 1"))  # 触发连接校验，失败即抛错（上层捕获降级）
 
     def query(self, vector: list[float], top_k: int, project_id: int,
               doc_types: list[str] | None = None) -> list[VectorHit]:
-        raise NotImplementedError("PgVectorStore 需生产 PostgreSQL 环境验证")
+        if not vector or not any(vector):
+            return []  # 零向量（查询词与词表无交集）无检索意义，与 db 后端行为一致
+        # 注意：PG 浮点比较中 NaN 恒大于一切数，必须用 <= 1 显式排除零向量产生的 NaN 分数
+        stmt = text(
+            """
+            SELECT chunk_id, 1 - (vector <=> CAST(:q AS vector)) AS score
+            FROM vector_entries
+            WHERE project_id = :project_id
+              AND 1 - (vector <=> CAST(:q AS vector)) > 0.05
+              AND 1 - (vector <=> CAST(:q AS vector)) <= 1
+            """
+        )
+        params: dict = {"q": str(vector), "project_id": project_id}
+        if doc_types:
+            stmt = text(
+                """
+                SELECT chunk_id, 1 - (vector <=> CAST(:q AS vector)) AS score
+                FROM vector_entries
+                WHERE project_id = :project_id
+                  AND doc_type = ANY(:doc_types)
+                  AND 1 - (vector <=> CAST(:q AS vector)) > 0.05
+                  AND 1 - (vector <=> CAST(:q AS vector)) <= 1
+                """
+            )
+            params["doc_types"] = list(doc_types)
+        rows = self._db.execute(stmt, params).all()
+        hits = [VectorHit(int(r[0]), round(float(r[1]), 4)) for r in rows if math.isfinite(float(r[1]))]
+        hits.sort(key=lambda h: h.score, reverse=True)
+        return hits[:top_k]
 
     def upsert(self, chunk_id: int, vector: list[float], metadata: dict) -> None:
-        raise NotImplementedError("PgVectorStore 需生产 PostgreSQL 环境验证")
+        self._db.execute(
+            text(
+                """
+                INSERT INTO vector_entries (chunk_id, vector, project_id, doc_type)
+                VALUES (:chunk_id, CAST(:v AS vector), :project_id, :doc_type)
+                ON CONFLICT (chunk_id) DO UPDATE SET
+                    vector = EXCLUDED.vector,
+                    project_id = EXCLUDED.project_id,
+                    doc_type = EXCLUDED.doc_type
+                """
+            ),
+            {"chunk_id": chunk_id, "v": str(vector),
+             "project_id": int(metadata.get("project_id", 0)),
+             "doc_type": str(metadata.get("doc_type", "") or "")},
+        )
+        self._db.commit()
 
     def rebuild(self, db) -> None:
-        raise NotImplementedError("PgVectorStore 需生产 PostgreSQL 环境验证")
+        """从 DB 回填全量子块向量（切换后端后调用一次，幂等）。
+
+        用当前固化词表重新计算向量（而非复制 DB 中历史向量），
+        保证 vector_entries 维度与检索路径一致（TF-IDF 词表可复算）。
+        """
+        from knowledge.chunking import tokenize
+        from knowledge.embeddings import TfidfEmbedder, create_embedder
+        from sqlalchemy import select
+
+        from web.models import KnowledgeChunk, KnowledgeDoc
+
+        rows = db.execute(
+            select(KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.doc_type,
+                   KnowledgeDoc.project_id)
+            .join(KnowledgeDoc, KnowledgeDoc.id == KnowledgeChunk.doc_id)
+            .where(KnowledgeChunk.is_parent.is_(False))
+        ).all()
+        embedder = create_embedder()
+        if isinstance(embedder, TfidfEmbedder) and not embedder._fitted and rows:
+            embedder.fit([tokenize(r[1]) for r in rows])
+        vectors = embedder.embed([r[1] for r in rows]) if rows else []
+        db.execute(text("DELETE FROM vector_entries"))
+        for (cid, _content, dtype, pid), vec in zip(rows, vectors):
+            if vec:
+                self.upsert(cid, vec, {"project_id": pid, "doc_type": dtype or ""})
+        db.commit()
+
+
+def _is_postgres(db) -> bool:
+    """按 SQLAlchemy 方言判断当前数据库是否为 PostgreSQL。"""
+    try:
+        return db.get_bind().dialect.name == "postgresql"
+    except Exception:  # noqa: BLE001 连接未建立等异常一律按非 PG 处理
+        return False
 
 
 def create_vectorstore(db) -> VectorStore:
-    """按 AI_TEST_VECTOR_STORE 选型（auto|db|chroma|pgvector），缺依赖自动降级 db。"""
+    """按 AI_TEST_VECTOR_STORE 选型（auto|db|chroma|pgvector），缺依赖自动降级 db。
+
+    auto：PostgreSQL 连接优先 pgvector（真实向量库）；否则尝试 chroma，再降级 db。
+    """
     choice = os.environ.get("AI_TEST_VECTOR_STORE", "auto").lower()
+    if choice in ("pgvector",) or (choice == "auto" and _is_postgres(db)):
+        try:
+            return PgVectorStore(db)
+        except Exception as e:  # noqa: BLE001
+            print(f"[vectorstore] pgvector 不可用，降级 db：{e}")
     if choice in ("chroma", "auto"):
         try:
             return ChromaVectorStore(db)
         except Exception as e:  # noqa: BLE001
             if choice == "chroma":
                 print(f"[vectorstore] chroma 不可用，降级 db：{e}")
-    if choice in ("pgvector",):
-        try:
-            return PgVectorStore(db)
-        except Exception as e:  # noqa: BLE001
-            print(f"[vectorstore] pgvector 不可用，降级 db：{e}")
     return DbVectorStore(db)

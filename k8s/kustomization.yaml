@@ -3,6 +3,7 @@ kind: Kustomization
 namespace: intelligent-test
 resources:
   - namespace.yaml
+  - postgres.yaml
   - pvc.yaml
   - deployment.yaml
   - service.yaml

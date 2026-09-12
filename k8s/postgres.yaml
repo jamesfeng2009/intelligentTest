@@ -1,0 +1,95 @@
+# AI 测试智能体平台 — PostgreSQL 16 + pgvector（向量检索生产后端）
+# 单副本 StatefulSet，强制调度法兰克福（region=eu），local-path 本地盘持久化
+# 密码说明：集群内网 ClusterIP Service，未暴露公网；学习场景密码入私有仓库 GitOps 管理
+apiVersion: v1
+kind: Secret
+metadata:
+  name: itest-pg-secret
+  namespace: intelligent-test
+stringData:
+  password: ai_test_pg_2026
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: intelligent-test
+spec:
+  replicas: 1
+  serviceName: postgres
+  selector:
+    matchLabels:
+      app: itest-postgres
+  template:
+    metadata:
+      labels:
+        app: itest-postgres
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: region
+                    operator: In
+                    values:
+                      - eu # 与应用同节点，避免跨地域 DB 延迟
+      containers:
+        - name: postgres
+          # pgvector 官方镜像：自带 vector 扩展（应用启动时 CREATE EXTENSION IF NOT EXISTS）
+          image: pgvector/pgvector:pg16
+          ports:
+            - containerPort: 5432
+          env:
+            - name: TZ
+              value: Asia/Shanghai
+            - name: POSTGRES_USER
+              value: ai_test
+            - name: POSTGRES_DB
+              value: ai_test
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: itest-pg-secret
+                  key: password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 400m
+              memory: 384Mi # 法兰克福节点 2C/1.8G，控制 PG 配额
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "ai_test", "-d", "ai_test"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "ai_test", "-d", "ai_test"]
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          volumeMounts:
+            - name: pg-data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pg-data
+      spec:
+        storageClassName: local-path
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: intelligent-test
+spec:
+  selector:
+    app: itest-postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

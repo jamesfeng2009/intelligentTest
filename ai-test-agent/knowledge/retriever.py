@@ -28,10 +28,9 @@ def retrieve(db: Session, project_id: int, question: str, top_k: int = 3,
     from web.models import KnowledgeChunk, KnowledgeDoc
 
     embedder = embedder or create_embedder()
-    if isinstance(embedder, TfidfEmbedder) and not embedder._terms:
-        # 本地 TF-IDF：词表未构建时从全库子块重建（幂等、可复算）
-        all_texts = db.query(KnowledgeChunk.content).filter(KnowledgeChunk.is_parent.is_(False)).all()
-        embedder.fit([tokenize(c[0]) for c in all_texts])
+    if isinstance(embedder, TfidfEmbedder) and not embedder._fitted:
+        # 词表尚未建立（知识库还没有入库文档）→ 无可检索内容；词表仅在入库时固化
+        return []
 
     qvec = embedder.embed([question])[0]
     store = create_vectorstore(db)

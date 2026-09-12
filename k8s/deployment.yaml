@@ -1,6 +1,6 @@
 # AI 测试智能体平台：单副本，强制调度法兰克福（region=eu）
-# SQLite 存储（/app/data 挂 PVC，local-path 本地盘），Recreate 避免 RWO 卷双挂
-# 资源约束对齐法兰克福节点（2C/1.8G）：不叠加高负载，单副本限额
+# PostgreSQL 生产存储（DATABASE_URL → 同 namespace 的 postgres Service + pgvector）
+# /app/data 仍挂 PVC（本地文件兜底），Recreate 避免 RWO 卷双挂
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -29,6 +29,17 @@ spec:
                       - eu
       imagePullSecrets:
         - name: acr-pull-secret # 手工创建（不入 Git）
+      initContainers:
+        - name: wait-pg
+          image: busybox:1.36
+          command: ["sh", "-c", "until nc -z postgres 5432; do echo waiting for postgres; sleep 2; done"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
       containers:
         - name: intelligent-test
           # tag 由 CI 自动改写（Bump manifest image tag 步骤）
@@ -38,6 +49,14 @@ spec:
           env:
             - name: TZ
               value: Asia/Shanghai
+            # PostgreSQL 生产存储：密码从 Secret 注入后拼接 DATABASE_URL
+            - name: PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: itest-pg-secret
+                  key: password
+            - name: DATABASE_URL
+              value: postgresql+psycopg://ai_test:$(PG_PASSWORD)@postgres:5432/ai_test
             # LLM key 不入 Git：由 Secret 注入（kubectl 手工创建 itest-llm-secret）
             # 未配置时应用自动进入 mock 模式（平台仍可用，LLM 相关功能降级）
             - name: AI_TEST_LLM_API_KEY

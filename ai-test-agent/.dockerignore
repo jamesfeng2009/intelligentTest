@@ -7,3 +7,5 @@ __pycache__/
 .coverage
 htmlcov/
 .git/
+frontend/_backup/
+scripts/__pycache__/

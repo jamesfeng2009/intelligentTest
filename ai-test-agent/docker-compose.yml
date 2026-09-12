@@ -1,18 +1,20 @@
 # AI 测试智能体平台 — 生产模式基础设施（PostgreSQL + MinIO）
 # 用法：docker compose up -d
 # 平台切换到生产存储：
-#   export DATABASE_URL="postgresql+psycopg://ai_test:ai_test@localhost:5432/ai_test"
+#   export DATABASE_URL="postgresql+psycopg://ai_test:ai_test@localhost:5434/ai_test"
 #   export MINIO_ENDPOINT="localhost:9000" MINIO_ACCESS_KEY=minioadmin MINIO_SECRET_KEY=minioadmin
 services:
   postgres:
-    image: postgres:16-alpine
+    # pgvector/pgvector:pg16 自带 pgvector 扩展（向量检索生产后端所需）
+    image: pgvector/pgvector:pg16
     container_name: ai-test-pg
     environment:
       POSTGRES_USER: ai_test
       POSTGRES_PASSWORD: ai_test
       POSTGRES_DB: ai_test
     ports:
-      - "5432:5432"
+      # 本机 5432/5433 已被其他项目或 Docker 代理占用，本项目固定映射 5434
+      - "5434:5432"
     volumes:
       - pg-data:/var/lib/postgresql/data
     healthcheck:

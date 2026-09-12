@@ -41,7 +41,90 @@ def init_db() -> None:
     from . import models  # noqa: F401  确保模型注册
 
     Base.metadata.create_all(engine)
+    _init_pg_vector(engine)
+    _ensure_pg_cascades(engine)
     _migrate(engine)
+
+
+# (表, 旧约束名, 新约束名, 列, 引用表, 删除行为)
+_PG_CASCADE_FKS = [
+    ("repositories", "repositories_project_id_fkey", "fk_repositories_project", "project_id", "projects", "CASCADE"),
+    ("tasks", "tasks_project_id_fkey", "fk_tasks_project", "project_id", "projects", "CASCADE"),
+    ("tasks", "tasks_repo_id_fkey", "fk_tasks_repo", "repo_id", "repositories", "SET NULL"),
+    ("reports", "reports_task_id_fkey", "fk_reports_task", "task_id", "tasks", "CASCADE"),
+    ("knowledge_docs", "knowledge_docs_project_id_fkey", "fk_knowledge_docs_project", "project_id", "projects", "CASCADE"),
+    ("knowledge_chunks", "knowledge_chunks_doc_id_fkey", "fk_knowledge_chunks_doc", "doc_id", "knowledge_docs", "CASCADE"),
+    ("review_tasks", "review_tasks_task_id_fkey", "fk_review_tasks_task", "task_id", "tasks", "CASCADE"),
+    ("review_tasks", "review_tasks_sample_id_fkey", "fk_review_tasks_sample", "sample_id", "eval_samples", "CASCADE"),
+    ("metric_snapshots", "metric_snapshots_project_id_fkey", "fk_metric_snapshots_project", "project_id", "projects", "CASCADE"),
+    ("trigger_rules", "trigger_rules_repo_id_fkey", "fk_trigger_rules_repo", "repo_id", "repositories", "CASCADE"),
+]
+
+
+def _ensure_pg_cascades(engine) -> None:
+    """存量库迁移：为历史外键补齐 ON DELETE 行为（新库 create_all 已按 models.py 生成）。
+
+    修复删除链路：删项目/仓库/任务/知识文档时，依赖它们的子表行自动级联清理
+    （或 SET NULL，如任务引用仓库被删时保留任务）。幂等，可重复执行。
+    """
+    import sqlalchemy as sa
+
+    if not _database_url().startswith("postgresql"):
+        return
+    with engine.begin() as conn:
+        for table, old_name, new_name, col, ref, action in _PG_CASCADE_FKS:
+            conn.execute(sa.text(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = '{new_name}') THEN
+                        ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {old_name};
+                        ALTER TABLE {table} ADD CONSTRAINT {new_name}
+                            FOREIGN KEY ({col}) REFERENCES {ref}(id) ON DELETE {action};
+                    END IF;
+                END $$;
+            """))
+
+
+def _init_pg_vector(engine) -> None:
+    """PostgreSQL 生产模式：启用 pgvector 扩展并创建向量索引表 vector_entries。
+
+    向量索引只存 chunk_id + vector + 元数据；DB 行（knowledge_chunks）始终是内容权威源，
+    父块全文 / 来源 / 文档归属仍从 DB 回查（与 PgVectorStore 实现对齐）。
+    chunk_id 外键 ON DELETE CASCADE：删除知识块时向量索引自动清理，不留孤儿行。
+    """
+    import sqlalchemy as sa
+
+    if not _database_url().startswith("postgresql"):
+        return
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
+        conn.execute(sa.text(
+            """
+            CREATE TABLE IF NOT EXISTS vector_entries (
+                chunk_id    BIGINT PRIMARY KEY,
+                vector      vector,          -- 不固定维度：本地 TF-IDF 维度随词表变化
+                project_id  INTEGER NOT NULL,
+                doc_type    TEXT NOT NULL DEFAULT '',
+                CONSTRAINT fk_vector_entries_chunk
+                    FOREIGN KEY (chunk_id) REFERENCES knowledge_chunks(id) ON DELETE CASCADE
+            )
+            """
+        ))
+        # 存量表（无 FK 的历史库）补约束；PG 无 ADD CONSTRAINT IF NOT EXISTS，用 DO 块幂等处理
+        conn.execute(sa.text(
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint WHERE conname = 'fk_vector_entries_chunk'
+                ) THEN
+                    ALTER TABLE vector_entries
+                        ADD CONSTRAINT fk_vector_entries_chunk
+                        FOREIGN KEY (chunk_id) REFERENCES knowledge_chunks(id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            """
+        ))
 
 
 def _migrate(engine) -> None:
