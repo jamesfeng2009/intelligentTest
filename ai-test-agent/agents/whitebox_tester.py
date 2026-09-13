@@ -18,6 +18,8 @@ from core.llm import BaseLLM
 from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import TestPlan, TestTask
 from harness.artifacts import ArtifactManager
+from harness.state_machine import State
+from .registry import register_agent
 from whitebox.code_reviewer import review_changed_functions
 from whitebox.contract_check import detect_contract_changes
 from whitebox.git_diff import get_changed_functions
@@ -28,6 +30,11 @@ from whitebox.test_generator import generate_and_execute
 logger = get_logger("whitebox")
 
 
+@register_agent(
+    name="whitebox", kind="whitebox", state=State.WHITEBOX_TEST, role="main", requires=("repo_path",), mainline=True,
+    description="白盒变更分析（git diff→AST→影响面→单测）",
+    harness_default={"max_functions": 20, "guards": ["危险模式检查", "变更范围限制"]},
+)
 class WhiteboxTester:
     def __init__(self, llm: BaseLLM, artifacts: ArtifactManager | None = None) -> None:
         self.llm = llm

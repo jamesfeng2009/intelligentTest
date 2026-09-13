@@ -21,6 +21,8 @@ from core.llm import BaseLLM
 from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import TestPlan, TestTask
 from harness.artifacts import ArtifactManager
+from harness.state_machine import State
+from .registry import register_agent
 
 logger = get_logger("functional_reviewer")
 
@@ -28,6 +30,11 @@ logger = get_logger("functional_reviewer")
 RULE_FINDING_SOURCE = "程序硬检查"
 
 
+@register_agent(
+    name="functional_reviewer", kind="review", state=State.CASE_REVIEW, role="review",
+    description="功能用例独立评审（B 模型：需求符合性 + 接口文档逻辑）——横切质量门",
+    harness_default={"guards": ["程序硬检查", "语义评审", "修订回环"]},
+)
 class FunctionalReviewer:
     def __init__(self, review_llm: BaseLLM, artifacts: ArtifactManager | None = None,
                  generator_llm: BaseLLM | None = None) -> None:

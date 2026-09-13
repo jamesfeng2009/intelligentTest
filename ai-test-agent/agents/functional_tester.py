@@ -20,10 +20,17 @@ from core.llm import BaseLLM
 from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import FUNCTIONAL_CATEGORIES, FunctionalCase, TestPlan, TestTask
 from harness.artifacts import ArtifactManager
+from harness.state_machine import State
+from .registry import register_agent
 
 logger = get_logger("functional_tester")
 
 
+@register_agent(
+    name="functional", kind="functional", state=State.FUNCTIONAL_TEST, role="main", requires=("openapi",), mainline=True,
+    description="功能用例生成（A 模型：需求 + 接口文档 → 场景用例）",
+    harness_default={"max_cases": 12, "guards": ["接口引用合法性", "必备字段完整性"]},
+)
 class FunctionalTester:
     def __init__(self, llm: BaseLLM, artifacts: ArtifactManager | None = None) -> None:
         self.llm = llm

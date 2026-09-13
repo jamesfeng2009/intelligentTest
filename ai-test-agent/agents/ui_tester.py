@@ -21,12 +21,19 @@ from core.llm import BaseLLM
 from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import TestPlan, TestTask
 from harness.artifacts import ArtifactManager
+from harness.state_machine import State
+from .registry import register_agent
 
 logger = get_logger("ui_tester")
 
 MAX_RETRY = 2
 
 
+@register_agent(
+    name="ui", kind="ui", state=State.UI_TEST, role="main", requires=("ui_base_url",), mainline=True,
+    description="UI 端到端（Midscene 脚本→真实浏览器→自愈重试）",
+    harness_default={"max_steps": 20, "guards": ["定位超时 5s", "自愈重试 2"]},
+)
 class UITester:
     def __init__(self, llm: BaseLLM, artifacts: ArtifactManager | None = None) -> None:
         self.llm = llm

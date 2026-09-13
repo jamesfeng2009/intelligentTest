@@ -20,6 +20,8 @@ from core.llm import BaseLLM
 from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import TestPlan, TestTask
 from harness.artifacts import ArtifactManager
+from harness.state_machine import State
+from .registry import register_agent
 
 logger = get_logger("security_tester")
 
@@ -27,6 +29,11 @@ SECURITY_CATEGORIES = ("unauthorized_access", "injection", "auth_credential",
                        "sensitive_data", "rate_limit")
 
 
+@register_agent(
+    name="security", kind="security", state=State.SECURITY_TEST, role="main", requires=("openapi",), mainline=True,
+    description="安全测试（A 模型：越权/注入/凭证/敏感数据用例 + 鉴权缺口静态扫描）",
+    harness_default={"max_cases": 10, "guards": ["鉴权缺口扫描", "注入检测"]},
+)
 class SecurityTester:
     def __init__(self, llm: BaseLLM, artifacts: ArtifactManager | None = None) -> None:
         self.llm = llm

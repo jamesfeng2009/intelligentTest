@@ -27,6 +27,8 @@ from core.llm import BaseLLM
 from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import TestPlan, TestTask
 from harness.artifacts import ArtifactManager
+from harness.state_machine import State
+from .registry import register_agent
 
 logger = get_logger("api_tester")
 
@@ -84,6 +86,11 @@ def _extract_params(op: dict) -> dict:
 
 
 # ---------------- Agent ----------------
+@register_agent(
+    name="api", kind="api", state=State.API_TEST, role="main", mainline=True,
+    description="API 契约测试（OpenAPI 解析→用例→pytest→JUnit）",
+    harness_default={"max_cases": 12, "guards": ["请求超时 10s", "状态码校验"]},
+)
 class APITester:
     def __init__(self, llm: BaseLLM, artifacts: ArtifactManager | None = None) -> None:
         self.llm = llm
