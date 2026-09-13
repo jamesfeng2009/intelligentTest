@@ -34,7 +34,7 @@ spec:
       containers:
         - name: intelligent-test
           # tag 由 CI 自动改写（Bump manifest image tag 步骤）
-          image: crpi-w8stgy0ei3hb3sc5.cn-shanghai.personal.cr.aliyuncs.com/duonera/intelligent-test:20260913022708-76b5d58
+          image: crpi-w8stgy0ei3hb3sc5.cn-shanghai.personal.cr.aliyuncs.com/duonera/intelligent-test:20260913031159-e60b36b
           ports:
             - containerPort: 8000
           env:
