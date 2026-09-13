@@ -61,9 +61,28 @@ spec:
               command: ["pg_isready", "-U", "ai_test", "-d", "ai_test"]
             initialDelaySeconds: 20
             periodSeconds: 20
+          # 安全加固：pgvector:pg16(debian) 内置 postgres 用户(uid 999)。
+          # 前置条件：数据卷目录需 chown 999:999（runbook：scale 0 → chown → 恢复）
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: pg-data
               mountPath: /var/lib/postgresql/data
+            - name: sock
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: sock
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
   volumeClaimTemplates:
     - metadata:
         name: pg-data
