@@ -1,0 +1,17 @@
+# test overlay：测试环境（阶段1 同集群隔离，阶段2 迁独立测试集群）
+# 发布流：CI bump base tag 自动同步（automated on）——测试环境永远追踪最新 main
+# 前置（一次性，手动 apply，不入 Git）：
+#   itest-pg-secret（key: password）；可选 itest-llm-secret（key: api-key，缺失自动 mock 模式）
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: intelligent-test-test
+resources:
+  - ../../base
+  - namespace.yaml
+  - resource-quota.yaml
+patches:
+  # 测试入口：NodePort 30092（eu=30083 / cn=30084）
+  - path: service-patch.yaml
+    target:
+      kind: Service
+      name: intelligent-test
