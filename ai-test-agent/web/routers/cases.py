@@ -1,0 +1,145 @@
+"""测试用例库路由（③：CRUD + 从任务结果批量收编）。
+
+- GET    /cases                 列表（按项目/类型/状态过滤）
+- POST   /cases                新建（手工编写）
+- PUT    /cases/{id}            编辑
+- DELETE /cases/{id}            删除
+- POST   /cases/batch           把某次任务生成的用例收编入库
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from ..db import get_session
+from ..models import Project, Task, TestCase
+from ..schemas import CaseBatchIn, TestCaseIn, TestCaseOut
+from .auth import get_current_user, require_role
+
+router = APIRouter()
+
+
+def _map_raw(raw: dict) -> dict:
+    """把任务/报告里的各种用例字典归一化成 TestCase 字段。"""
+    title = str(raw.get("title") or raw.get("name") or "").strip()
+    steps = raw.get("steps") or []
+    if isinstance(steps, str):
+        steps = [s for s in (x.strip() for x in steps.splitlines()) if s]
+    steps = [str(s) for s in steps]
+
+    expected = str(raw.get("expected") or raw.get("assert") or "").strip()
+    if not expected and raw.get("status"):
+        expected = f"执行结果：{raw['status']}"
+
+    description = str(raw.get("description") or raw.get("feature") or "").strip()
+    endpoints = raw.get("involved_endpoints") or []
+    if isinstance(endpoints, list) and endpoints:
+        ep_text = "; ".join(f"{e.get('method','')} {e.get('path','')}".strip() for e in endpoints)
+        description = (description + f"（涉及接口：{ep_text}）").strip()
+    if raw.get("method") and raw.get("path"):
+        steps = [f"{raw['method']} {raw['path']}"] + steps
+
+    tags = raw.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+    return {
+        "title": title,
+        "description": description,
+        "steps": steps,
+        "expected": expected,
+        "automation_ref": str(raw.get("automation_ref") or raw.get("script_ref") or ""),
+        "tags": tags,
+        "priority": str(raw.get("priority") or "P2"),
+    }
+
+
+@router.get("/cases", response_model=list[TestCaseOut])
+def list_cases(project_id: int | None = None, case_type: str | None = None,
+               status: str | None = None, q: str | None = None,
+               db: Session = Depends(get_session), user: dict = Depends(require_role("task", "r"))):
+    query = db.query(TestCase).order_by(TestCase.id.desc())
+    if project_id:
+        query = query.filter_by(project_id=project_id)
+    if case_type:
+        query = query.filter_by(case_type=case_type)
+    if status:
+        query = query.filter_by(status=status)
+    if q:
+        like = f"%{q}%"
+        query = query.filter(TestCase.title.like(like))
+    return query.limit(200).all()
+
+
+@router.post("/cases", response_model=TestCaseOut, status_code=201)
+def create_case(body: TestCaseIn, db: Session = Depends(get_session),
+                user: dict = Depends(require_role("task", "w"))):
+    if db.get(Project, body.project_id) is None:
+        raise HTTPException(404, "项目不存在")
+    if not body.title.strip():
+        raise HTTPException(400, "用例标题必填")
+    c = TestCase(**body.model_dump())
+    c.created_by = user.get("username", "")
+    db.add(c)
+    db.commit()
+    db.refresh(c)
+    return c
+
+
+@router.put("/cases/{case_id}", response_model=TestCaseOut)
+def update_case(case_id: int, body: dict, db: Session = Depends(get_session),
+                user: dict = Depends(require_role("task", "w"))):
+    c = db.get(TestCase, case_id)
+    if c is None:
+        raise HTTPException(404, "用例不存在")
+    editable = {"title", "description", "steps", "expected", "automation_ref",
+                "status", "priority", "tags", "case_type"}
+    for k in editable:
+        if k in body:
+            setattr(c, k, body[k])
+    c.updated_at = datetime.now()
+    db.commit()
+    db.refresh(c)
+    return c
+
+
+@router.delete("/cases/{case_id}", status_code=204)
+def delete_case(case_id: int, db: Session = Depends(get_session),
+                user: dict = Depends(require_role("task", "w"))):
+    c = db.get(TestCase, case_id)
+    if c is None:
+        raise HTTPException(404, "用例不存在")
+    db.delete(c)
+    db.commit()
+
+
+@router.post("/cases/batch", status_code=201)
+def collect_cases(body: CaseBatchIn, db: Session = Depends(get_session),
+                  user: dict = Depends(require_role("task", "w"))):
+    """把任务生成的用例收编入库（source=generated）。project_id 可由 task_id 解析。"""
+    project_id = body.project_id
+    repo_id = body.repo_id
+    if body.task_id:
+        task_row = db.get(Task, body.task_id)
+        if task_row is None:
+            raise HTTPException(404, "任务不存在")
+        project_id = project_id or task_row.project_id
+        repo_id = repo_id if repo_id is not None else task_row.repo_id
+    if not project_id:
+        raise HTTPException(400, "缺少 project_id 或 task_id")
+
+    created = 0
+    for raw in body.cases:
+        mapped = _map_raw(raw)
+        if not mapped["title"]:
+            continue
+        c = TestCase(
+            project_id=project_id, repo_id=repo_id, task_id=body.task_id,
+            case_type=body.case_type, source="generated",
+            created_by=user.get("username", ""), **mapped,
+        )
+        db.add(c)
+        created += 1
+    db.commit()
+    return {"created": created}

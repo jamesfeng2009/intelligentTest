@@ -66,6 +66,8 @@ def _execute_task(task_row_id: int, llm_api_key: str | None = None,
 
     db: Session = SessionLocal()
     trace_id = ""
+    worktree_path: str | None = None
+    repo_row = None
     try:
         task_row = db.get(Task, task_row_id)
         if task_row is None:
@@ -79,13 +81,36 @@ def _execute_task(task_row_id: int, llm_api_key: str | None = None,
         from eval.trace import trace_log
 
         trace_log(db, trace_id, "queue", "任务进入执行队列", "info", input_=task_row.title)
-        trace_log(db, trace_id, "runner", f"{task_row.task_type} 执行开始", "info",
-                  input_=(task_row.requirement or "")[:500])
+
+        meta = dict(task_row.meta or {})
+
+        # ①② 白盒仓库接入：按 repo_id 解析仓库；填了 base/target commit 则建隔离 worktree
+        if task_row.repo_id:
+            from .git_service import GitRepoError, cleanup_worktree, prepare_worktree
+            from .models import Repository
+
+            repo_row = db.get(Repository, task_row.repo_id)
+            base_commit = meta.get("base_commit")
+            target_commit = meta.get("target_commit")
+            if repo_row and base_commit and target_commit:
+                try:
+                    worktree_path = prepare_worktree(repo_row, task_row.id, str(target_commit))
+                    meta["repo_path"] = worktree_path
+                    meta["base_commit"] = str(base_commit)
+                    meta["target_commit"] = str(target_commit)
+                    trace_log(db, trace_id, "runner",
+                              f"已在隔离 worktree 准备仓库：{worktree_path}", "info")
+                except GitRepoError as e:
+                    task_row.status = "failed"
+                    task_row.error = f"仓库/worktree 准备失败：{e}"
+                    task_row.finished_at = datetime.now()
+                    db.commit()
+                    return
 
         normalized = runner.run_task(
             requirement=task_row.requirement or "测试任务",
             task_type=task_row.task_type,
-            meta=dict(task_row.meta or {}),
+            meta=meta,
             llm_api_key=llm_api_key,
             llm_base_url=llm_base_url,
             llm_model=llm_model,
@@ -111,4 +136,11 @@ def _execute_task(task_row_id: int, llm_api_key: str | None = None,
             except Exception:  # noqa: BLE001
                 pass
     finally:
+        if worktree_path:
+            try:
+                from .git_service import cleanup_worktree
+
+                cleanup_worktree(repo_row, worktree_path)
+            except Exception:  # noqa: BLE001
+                pass
         db.close()

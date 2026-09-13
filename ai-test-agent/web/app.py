@@ -14,7 +14,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .db import get_session, init_db
-from .routers import auth, ci, evals, knowledge, projects, tasks
+from .routers import auth, cases, ci, evals, knowledge, projects, tasks
 from .storage import create_storage
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -62,6 +62,7 @@ def me(user: dict = Depends(auth.get_current_user)):
 # 业务路由
 app.include_router(projects.router, prefix="/api", tags=["项目/仓库/Agent/系统"])
 app.include_router(tasks.router, prefix="/api", tags=["任务/报告"])
+app.include_router(cases.router, prefix="/api", tags=["用例库"])
 app.include_router(knowledge.router, prefix="/api", tags=["知识库 RAG"])
 app.include_router(evals.router, prefix="/api", tags=["评估体系"])
 app.include_router(ci.router, prefix="/api", tags=["CI/CD"])

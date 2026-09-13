@@ -62,6 +62,18 @@ def create_repo(body: RepositoryIn, db: Session = Depends(get_session),
     db.add(r)
     db.commit()
     db.refresh(r)
+    # ① 校验/克隆：远程 URL 落地为裸仓镜像，本地路径校验是 git 仓库；失败则回滚并报错
+    from ..git_service import GitRepoError, ensure_repo_on_disk
+
+    try:
+        root, _bare = ensure_repo_on_disk(r)
+        r.status = "active"
+        db.commit()
+        db.refresh(r)
+    except GitRepoError as e:
+        db.delete(r)
+        db.commit()
+        raise HTTPException(400, f"仓库校验/克隆失败：{e}")
     return r
 
 

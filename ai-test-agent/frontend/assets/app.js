@@ -152,10 +152,10 @@ const App = {
     const hash = location.hash.replace(/^#/, '') || '/dashboard';
     const parts = hash.split('/').filter(Boolean);
     const page = parts[0] || 'dashboard';
-    const menuMap = { dashboard:'dashboard', projects:'projects', repos:'repos', tasks: parts[1]==='new'?'tasks/new':'tasks', task:'tasks', reports: parts[1]==='new'?'reports':'reports', agents:'agents', knowledge:'knowledge', ci:'ci', system:'system' };
+    const menuMap = { dashboard:'dashboard', projects:'projects', repos:'repos', tasks: parts[1]==='new'?'tasks/new':'tasks', task:'tasks', reports: parts[1]==='new'?'reports':'reports', cases:'cases', agents:'agents', knowledge:'knowledge', ci:'ci', system:'system' };
     const key = menuMap[page] || 'dashboard';
     document.querySelectorAll('.menu-item').forEach(a => a.classList.toggle('active', a.dataset.k === key));
-    const titles = { dashboard:'工作台', projects:'项目管理', repos:'代码仓库', tasks:'测试任务', task:'任务详情', 'tasks/new':'创建任务', reports:'测试报告', agents:'Agent 管理', knowledge:'知识库 RAG', ci:'CI/CD 集成', system:'系统管理' };
+    const titles = { dashboard:'工作台', projects:'项目管理', repos:'代码仓库', tasks:'测试任务', task:'任务详情', 'tasks/new':'创建任务', reports:'测试报告', cases:'用例库', agents:'Agent 管理', knowledge:'知识库 RAG', ci:'CI/CD 集成', system:'系统管理' };
     document.getElementById('page-title').textContent = titles[page] || '工作台';
 
     const content = document.getElementById('content');
@@ -166,6 +166,7 @@ const App = {
       tasks: () => parts[1] === 'new' ? this.renderTaskNew(content) : this.renderTasks(content),
       task: () => this.renderTaskDetail(content, parts[1]),
       reports: () => parts[1] ? this.renderReport(content, parts[1], parts[2]) : this.renderReports(content),
+      cases: () => this.renderCases(content),
       agents: () => this.renderAgents(content),
       knowledge: () => this.renderKnowledge(content),
       ci: () => this.renderCI(content),
@@ -274,9 +275,11 @@ const App = {
             <select id="nr-lang" style="flex:1;min-width:120px;padding:10px">
               <option value="python">Python</option><option value="javascript">JavaScript</option><option value="typescript">TypeScript</option><option value="go">Go</option>
             </select>
-            <input id="nr-url" class="ipt" style="flex:2;min-width:220px" placeholder="仓库 URL / 本地路径">
+            <input id="nr-branch" class="ipt" style="width:120px;min-width:110px" placeholder="默认分支 main" value="main">
+            <input id="nr-url" class="ipt" style="flex:2;min-width:220px" placeholder="仓库 URL（https/ssh）或本机绝对路径">
             <button class="btn primary" onclick="App.createRepo()">添加</button>
           </div>
+          <div class="hint" style="margin-top:8px">远程 URL 会自动 clone 成裸仓镜像到 data/repos；填本机绝对路径则直接作为白盒分析目录（必须是 git 仓库）。添加时会立即校验。</div>
         </div>
         <div class="card"><h3>仓库列表</h3><table>
           <thead><tr><th>ID</th><th>仓库</th><th>语言</th><th>分支</th><th>URL/路径</th><th>状态</th></tr></thead>
@@ -287,11 +290,19 @@ const App = {
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
   async createRepo() {
+    const url = document.getElementById('nr-url').value.trim();
     const body = { project_id:+document.getElementById('nr-proj').value, name:document.getElementById('nr-name').value.trim(),
-      language:document.getElementById('nr-lang').value, url:document.getElementById('nr-url').value.trim() };
+      language:document.getElementById('nr-lang').value,
+      default_branch:(document.getElementById('nr-branch').value||'main').trim() || 'main' };
     if (!body.name) return alert('请输入仓库名');
-    await this.api('/api/repos', { method:'POST', body:JSON.stringify(body) });
-    location.reload();
+    if (!url) return alert('请填写仓库 URL 或本地路径');
+    // 本机绝对路径 → 存 local_path；远程 URL → 存 url
+    const remote = /^(https?:|ssh:|git:|git@)/.test(url);
+    if (remote) body.url = url; else body.local_path = url;
+    try {
+      await this.api('/api/repos', { method:'POST', body:JSON.stringify(body) });
+      location.reload();
+    } catch (e) { alert('添加失败：' + e.message); }
   },
 
   /* ============ 任务列表 ============ */
@@ -341,6 +352,9 @@ const App = {
             <label style="margin-right:16px"><input type="checkbox" id="tw-s-ui" checked> UI</label>
             <label><input type="checkbox" id="tw-s-wb" checked> 白盒</label>
           </div></div>
+          <div class="form-row"><label>白盒基线 commit</label><input id="tw-base" class="ipt" placeholder="分支名或 SHA，如 main / <base-sha>"></div>
+          <div class="form-row"><label>白盒目标 commit</label><input id="tw-target" class="ipt" placeholder="分支名或 SHA，如 HEAD / <target-sha>"></div>
+          <div class="hint">选中仓库且两项都填时，将自动在隔离 worktree 中做 git diff 分析并生成/执行单测；留空则使用内置 demo 仓库。</div>
           <button class="btn primary" onclick="App.submitTask()">提交任务（异步执行）</button>
           <div id="tw-msg" class="hint" style="margin-top:10px"></div>
         </div>`;
@@ -351,6 +365,10 @@ const App = {
     if (document.getElementById('tw-s-api').checked) scope.push('api');
     if (document.getElementById('tw-s-ui').checked) scope.push('ui');
     if (document.getElementById('tw-s-wb').checked) scope.push('whitebox');
+    const base = (document.getElementById('tw-base').value||'').trim();
+    const target = (document.getElementById('tw-target').value||'').trim();
+    const meta = {};
+    if (base && target) { meta.base_commit = base; meta.target_commit = target; }
     const body = {
       project_id: +document.getElementById('tw-proj').value,
       repo_id: +document.getElementById('tw-repo').value || null,
@@ -358,7 +376,7 @@ const App = {
       task_type: document.getElementById('tw-type').value,
       requirement: document.getElementById('tw-req').value.trim(),
       scope,
-      meta: {},
+      meta,
       ...this.llmPayload(),
     };
     const btn = event.target; btn.disabled = true; btn.textContent = '已提交…';
@@ -506,6 +524,136 @@ const App = {
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
 
+  /* ============ 用例库（③） ============ */
+  async renderCases(el) {
+    this._casesEl = el;
+    await this.reloadCases();
+  },
+  async reloadCases() {
+    const el = this._casesEl;
+    try {
+      const qp = new URLSearchParams();
+      const pf = document.getElementById('csf-proj'); if (pf && pf.value) qp.set('project_id', pf.value);
+      const tf = document.getElementById('csf-type'); if (tf && tf.value) qp.set('case_type', tf.value);
+      const sf = document.getElementById('csf-status'); if (sf && sf.value) qp.set('status', sf.value);
+      const q = document.getElementById('csf-q'); if (q && q.value) qp.set('q', q.value);
+      const [projects, list] = await Promise.all([
+        this.api('/api/projects'),
+        this.api('/api/cases?' + qp.toString()),
+      ]);
+      this._caseProjects = projects;
+      this._caseProjectSel = projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+      const rowHtml = (list||[]).map(c => `<tr>
+        <td>#${c.id}</td>
+        <td><span class="tag purple">${c.case_type}</span></td>
+        <td>${this.esc(c.title)}<div class="muted" style="font-size:12px">${this.esc((c.description||'').slice(0,60))}</div></td>
+        <td>${c.priority||'P2'}</td>
+        <td><span class="tag ${c.status==='enabled'?'green':c.status==='draft'?'gray':'blue'}">${c.status}</span></td>
+        <td>${(c.tags||[]).map(t=>`<span class="tag gray">${this.esc(t)}</span>`).join(' ')||'—'}</td>
+        <td><span class="tag ${c.source==='generated'?'blue':'gray'}">${c.source==='generated'?'AI 生成':'手工'}</span></td>
+        <td>
+          <a class="link" href="javascript:void(0)" onclick="App.editCase(${c.id})">编辑</a>
+          <a class="link" style="margin-left:6px" href="javascript:void(0)" onclick="App.deleteCase(${c.id})">删除</a>
+        </td></tr>`).join('') || '<tr><td colspan="8" class="empty">暂无用例，点「新建用例」或从任务报告「收编」</td></tr>';
+      const fv = (id) => (document.getElementById(id)||{}).value || '';
+      el.innerHTML = `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
+            <h3 style="margin:0">用例库（${(list||[]).length} 条）</h3>
+            <button class="btn primary" onclick="App.openCaseEditor()">+ 新建用例</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+            <select id="csf-proj" class="ipt" style="width:150px" onchange="App.reloadCases()">
+              <option value="">全部项目</option>${this._caseProjectSel}
+            </select>
+            <select id="csf-type" class="ipt" style="width:120px" onchange="App.reloadCases()">
+              <option value="">全部类型</option>
+              <option value="functional">功能</option><option value="api">API</option><option value="ui">UI</option><option value="unit">单测</option>
+            </select>
+            <select id="csf-status" class="ipt" style="width:120px" onchange="App.reloadCases()">
+              <option value="">全部状态</option>
+              <option value="draft">draft</option><option value="ready">ready</option><option value="enabled">enabled</option><option value="obsolete">obsolete</option>
+            </select>
+            <input id="csf-q" class="ipt" style="flex:1;min-width:160px" placeholder="按标题搜索" value="${this.esc(fv('csf-q'))}" onkeydown="if(event.key==='Enter')App.reloadCases()">
+            <button class="btn ghost small" onclick="App.reloadCases()">筛选</button>
+          </div>
+          <div id="case-editor" style="display:none;margin-bottom:14px;border:1px solid #e5e7eb;border-radius:8px;padding:14px;background:#f8fafc"></div>
+          <table><thead><tr><th>ID</th><th>类型</th><th>标题</th><th>优先级</th><th>状态</th><th>标签</th><th>来源</th><th>操作</th></tr></thead>
+          <tbody>${rowHtml}</tbody></table>
+        </div>`;
+    } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
+  },
+  openCaseEditor(c) {
+    const box = document.getElementById('case-editor');
+    const cur = c || {project_id:(this._caseProjects&&this._caseProjects[0]&&this._caseProjects[0].id)||1, case_type:'functional', priority:'P2', status:'draft'};
+    box.style.display = 'block';
+    box.innerHTML = `
+      <h4 style="margin:0 0 10px">${c? '编辑用例 #'+c.id : '新建用例'}</h4>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <select id="cs-proj" class="ipt">${(this._caseProjects||[]).map(p=>`<option value="${p.id}" ${cur.project_id===p.id?'selected':''}>${p.name}</option>`).join('')}</select>
+        <select id="cs-type" class="ipt">
+          ${['functional','api','ui','unit'].map(t=>`<option value="${t}" ${cur.case_type===t?'selected':''}>${{functional:'功能',api:'API',ui:'UI',unit:'单测'}[t]}</option>`).join('')}
+        </select>
+        <select id="cs-pri" class="ipt">${['P0','P1','P2','P3'].map(p=>`<option ${cur.priority===p?'selected':''}>${p}</option>`).join('')}</select>
+        <select id="cs-status" class="ipt">${['draft','ready','enabled','obsolete'].map(s=>`<option value="${s}" ${cur.status===s?'selected':''}>${s}</option>`).join('')}</select>
+      </div>
+      <input id="cs-title" class="ipt" style="margin-top:8px" placeholder="用例标题" value="${this.esc(cur.title||'')}">
+      <input id="cs-desc" class="ipt" style="margin-top:8px" placeholder="描述（可空）" value="${this.esc(cur.description||'')}">
+      <textarea id="cs-steps" class="ipt" rows="3" style="margin-top:8px" placeholder="操作步骤，每行一条">${this.esc((cur.steps||[]).join('\n'))}</textarea>
+      <input id="cs-expected" class="ipt" style="margin-top:8px" placeholder="预期结果" value="${this.esc(cur.expected||'')}">
+      <input id="cs-tags" class="ipt" style="margin-top:8px" placeholder="标签，逗号分隔" value="${this.esc((cur.tags||[]).join(','))}">
+      <div style="margin-top:10px">
+        <button class="btn primary small" onclick="App.saveCase(${c?c.id:'null'})">保存</button>
+        <button class="btn ghost small" style="margin-left:6px" onclick="document.getElementById('case-editor').style.display='none'">取消</button>
+      </div>`;
+  },
+  async editCase(id) {
+    const list = await this.api('/api/cases');
+    const c = (list||[]).find(x=>x.id===id);
+    if (c) this.openCaseEditor(c);
+  },
+  async saveCase(id) {
+    const steps = document.getElementById('cs-steps').value.split('\n').map(s=>s.trim()).filter(Boolean);
+    const body = {
+      project_id: +document.getElementById('cs-proj').value,
+      case_type: document.getElementById('cs-type').value,
+      title: document.getElementById('cs-title').value.trim(),
+      description: document.getElementById('cs-desc').value.trim(),
+      steps,
+      expected: document.getElementById('cs-expected').value.trim(),
+      tags: document.getElementById('cs-tags').value.split(',').map(t=>t.trim()).filter(Boolean),
+      priority: document.getElementById('cs-pri').value,
+      status: document.getElementById('cs-status').value,
+    };
+    if (!body.title) return alert('请填写用例标题');
+    if (id && id !== 'null') await this.api('/api/cases/'+id, {method:'PUT', body:JSON.stringify(body)});
+    else await this.api('/api/cases', {method:'POST', body:JSON.stringify(body)});
+    location.hash = '#/cases'; location.reload();
+  },
+  async deleteCase(id) {
+    if (!confirm('确认删除该用例？')) return;
+    await this.api('/api/cases/'+id, {method:'DELETE'});
+    location.reload();
+  },
+  async collectReportCases(reportId, taskId) {
+    try {
+      const r = await this.api('/api/reports/' + reportId);
+      const detail = r.detail || {};
+      let cases = []; let case_type = 'functional';
+      const apiResults = (detail.results||[]).filter(x=>x && x.kind!=='ui' && x.name);
+      if ((detail.cases||[]).length) { cases = detail.cases; case_type = 'functional'; }
+      else if (apiResults.length) { cases = apiResults; case_type = 'api'; }
+      else if (r.report_type === 'ui' || detail.script) {
+        cases = [{ name: 'UI 流程脚本', steps: (detail.script||'').split('\n').slice(0,20), expected: '浏览器执行通过', automation_ref: detail.script||'' }];
+        case_type = 'ui';
+      }
+      if (!cases.length) return alert('本报告没有可收编的用例');
+      const out = await this.api('/api/cases/batch', { method:'POST',
+        body: JSON.stringify({ task_id: taskId || null, case_type, cases }) });
+      alert(`已收编 ${out.created} 条用例到用例库`);
+    } catch (e) { alert('收编失败：' + e.message); }
+  },
+
   /* ============ 报告详情（白盒 4 Tab / 黑盒） ============ */
   async renderReport(el, id, tab) {
     el.innerHTML = '<div class="empty">加载中…</div>';
@@ -551,7 +699,9 @@ const App = {
       }
       el.innerHTML = `<div class="card"><div class="kv"><div class="k">报告</div><div class="v">#${r.id} · ${r.summary}</div></div>
         <div class="kv"><div class="k">通过率</div><div class="v"><span class="tag ${r.failed?'red':'green'}">${r.passed}/${r.total}（${r.passed_rate}%）</span></div></div>
-        <div class="kv"><div class="k">时间</div><div class="v">${(r.created_at||'').slice(0,19)}</div></div></div>${body}`;
+        <div class="kv"><div class="k">时间</div><div class="v">${(r.created_at||'').slice(0,19)}</div></div>
+        <div style="margin-top:10px"><button class="btn primary small" onclick="App.collectReportCases(${r.id}, ${r.task_id})">收编为用例库</button>
+        <a class="btn ghost small" style="margin-left:6px" href="#/cases">前往用例库 →</a></div></div>${body}`;
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
 

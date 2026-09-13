@@ -218,3 +218,26 @@ class TriggerRule(Base):
     actions: Mapped[list] = mapped_column(JSON, default=list)  # ["whitebox","api"]
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+# ---------------- 测试用例库（③：编写 / 管理 / 收编） ----------------
+class TestCase(Base):
+    __tablename__ = "test_cases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    repo_id: Mapped[int | None] = mapped_column(ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True)
+    task_id: Mapped[int | None] = mapped_column(ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True)
+    case_type: Mapped[str] = mapped_column(String(32), index=True)  # api/ui/functional/unit
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    steps: Mapped[list] = mapped_column(JSON, default=list)        # 操作步骤列表
+    expected: Mapped[str] = mapped_column(Text, default="")       # 预期结果
+    automation_ref: Mapped[str] = mapped_column(String(512), default="")  # 脚本/产物引用
+    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)  # draft/ready/enabled/obsolete
+    priority: Mapped[str] = mapped_column(String(8), default="P2")  # P0/P1/P2/P3
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    source: Mapped[str] = mapped_column(String(16), default="manual")  # manual/generated
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now)

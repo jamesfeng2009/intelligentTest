@@ -148,3 +148,51 @@ class WebhookIn(BaseModel):
     repo: str = ""
     branch: str = "main"
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------- 测试用例库（③） ----------------
+class TestCaseIn(BaseModel):
+    project_id: int
+    repo_id: int | None = None
+    case_type: str = "functional"  # api/ui/functional/unit
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    steps: list[str] = Field(default_factory=list)
+    expected: str = ""
+    automation_ref: str = ""
+    status: str = "draft"
+    priority: str = "P2"
+    tags: list[str] = Field(default_factory=list)
+    source: str = "manual"
+    task_id: int | None = None
+
+
+class TestCaseOut(BaseModel):
+    id: int
+    project_id: int
+    repo_id: int | None
+    task_id: int | None
+    case_type: str
+    title: str
+    description: str
+    steps: list
+    expected: str
+    automation_ref: str
+    status: str
+    priority: str
+    tags: list
+    source: str
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class CaseBatchIn(BaseModel):
+    """把某次任务生成的用例批量收编进用例库。"""
+    task_id: int | None = None
+    project_id: int | None = None
+    repo_id: int | None = None
+    case_type: str = "functional"
+    cases: list[dict[str, Any]] = Field(default_factory=list)
