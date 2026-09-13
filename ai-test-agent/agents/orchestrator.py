@@ -174,11 +174,18 @@ class Orchestrator:
                 log_event(logger, "agent_skipped", {"agent": kind, "reason": f"缺少前置条件 {missing}"})
                 continue
             try:
-                self.sm.transition(spec.state, f"调度 {spec.name} Agent")
+                if spec.state is not None:
+                    self.sm.transition(spec.state, f"调度 {spec.name} Agent")
+                else:
+                    self.sm.transition(self.sm.state, f"调度 {spec.name} Agent（配置型）")
                 if kind == "functional":
                     outputs[kind] = self._run_functional(registry, cfgs, rag_context=rag_ctx)
                 else:
                     runner = spec.entry(self.llm, self.artifacts)
+                    # UI 配置型 Agent：把规则配置注入实例
+                    if spec.config is not None:
+                        runner.rule_config = spec.config
+                        runner.agent_name = spec.name
                     # B12：仅向声明支持 rag_context 的用例生成 Agent 注入知识上下文（自定义 Agent 不受影响）
                     import inspect
                     if "rag_context" in inspect.signature(runner.run).parameters:

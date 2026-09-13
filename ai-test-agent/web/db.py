@@ -141,6 +141,14 @@ def _migrate(engine) -> None:
                 conn.execute(sa.text("ALTER TABLE knowledge_chunks ADD COLUMN parent_id INTEGER DEFAULT 0"))
             if "is_parent" not in cols:
                 conn.execute(sa.text("ALTER TABLE knowledge_chunks ADD COLUMN is_parent BOOLEAN DEFAULT 0"))
+        # agent_configs：UI 配置型 Agent 支持（runner_kind / rule_config）
+        if insp.has_table("agent_configs"):
+            acols = {c["name"] for c in insp.get_columns("agent_configs")}
+            with engine.begin() as conn:
+                if "runner_kind" not in acols:
+                    conn.execute(sa.text("ALTER TABLE agent_configs ADD COLUMN runner_kind VARCHAR(32) DEFAULT 'builtin'"))
+                if "rule_config" not in acols:
+                    conn.execute(sa.text("ALTER TABLE agent_configs ADD COLUMN rule_config JSON DEFAULT '{}'"))
     except Exception:  # noqa: BLE001 迁移失败不阻断启动（新库 create_all 已含新列）
         pass
 

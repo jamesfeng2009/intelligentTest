@@ -203,6 +203,8 @@ class AgentConfig(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     model: Mapped[str] = mapped_column(String(128), default="")
     harness: Mapped[dict] = mapped_column(JSON, default=dict)  # max_steps/approvals/guards...
+    runner_kind: Mapped[str] = mapped_column(String(32), default="builtin")  # builtin=代码注册 / rule=UI 配置型
+    rule_config: Mapped[dict] = mapped_column(JSON, default=dict)  # rule 型：{rule_type, rules, blockers}
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
 

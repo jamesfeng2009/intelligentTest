@@ -44,6 +44,7 @@ class AgentSpec:
     description: str = ""
     harness_default: dict = field(default_factory=dict)   # 默认 harness 参数（seed 用）
     mainline: bool = False      # True=参与主线调度顺序；False=编排者/横切 Gate
+    config: dict | None = None  # UI 配置型 Agent 的规则配置（None=代码内置）
 
 
 def register_agent(name: str, kind: str, state: "State | None" = None,
@@ -127,9 +128,31 @@ def _ensure_loaded() -> None:
 
 
 def build_registry() -> dict[str, AgentSpec]:
-    """Agent 目录。返回 name → AgentSpec 的副本（主线顺序即 mainline 调度顺序）。"""
+    """Agent 目录。返回 name → AgentSpec 的副本（主线顺序即 mainline 调度顺序）。
+
+    内置代码 Agent 之外，再从 agent_configs 表加载 UI 配置型 Agent
+    （runner_kind="rule"），追加到主线末尾。DB 不可用时静默跳过。"""
     _ensure_loaded()
-    return dict(_AGENTS)
+    out = dict(_AGENTS)
+    try:
+        from web.db import SessionLocal
+        from web.models import AgentConfig
+        from .rule_tester import RuleBasedTester
+
+        with SessionLocal() as db:
+            rows = db.query(AgentConfig).filter(AgentConfig.runner_kind == "rule").all()
+            for r in rows:
+                out[r.name] = AgentSpec(
+                    name=r.name, entry=RuleBasedTester, kind="rule", state=None,
+                    role="main", requires=(),
+                    description=(r.rule_config or {}).get("description", "UI 配置型规则 Agent"),
+                    harness_default=dict(r.harness or {}),
+                    mainline=True,
+                    config=dict(r.rule_config or {}),
+                )
+    except Exception as e:  # noqa: BLE001 无 DB 环境不阻断
+        logger.debug("加载配置型 Agent 失败（可忽略）: %s", e)
+    return out
 
 
 def load_agent_configs() -> dict[str, dict]:

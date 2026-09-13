@@ -95,13 +95,37 @@
   </div>
 </div>
 
-<!-- 接入新 Agent 指南弹窗（只读说明） -->
+<!-- 接入新 Agent 配置弹窗（UI 配置型规则 Agent） -->
 <div id="agentguide-mask" class="modal-mask" style="display:none" onclick="if(event.target===this)App.closeAgentGuide()">
-  <div class="modal-card" style="max-width:560px">
-    <h3>如何接入一个新 Agent</h3>
-    <div id="agentguide-body" class="onb-body" style="margin-top:10px"></div>
-    <div style="display:flex;gap:10px;margin-top:16px;justify-content:flex-end">
-      <button class="btn ghost" onclick="App.closeAgentGuide()">关闭</button>
+  <div class="modal-card" style="max-width:680px">
+    <h3>接入新 Agent（规则型）</h3>
+    <p class="muted" style="margin:4px 0 12px">无需写代码：配置 HTTP 检查规则，保存启用后自动注册进主线调度。</p>
+
+    <div class="form-row">
+      <label>Agent 名称</label>
+      <input id="ag-name" class="ipt" placeholder="如 健康巡检 / 支付网关检查" autocomplete="off">
+    </div>
+    <div class="form-row">
+      <label>描述</label>
+      <input id="ag-desc" class="ipt" placeholder="一句话说明这个 Agent 干什么" autocomplete="off">
+    </div>
+
+    <div class="form-row">
+      <label>校验规则（必须满足，否则失败）</label>
+      <div id="ag-rules"></div>
+      <button class="btn ghost small" onclick="App.addRuleRow()" style="margin-top:6px">+ 加一条校验规则</button>
+    </div>
+
+    <div class="form-row">
+      <label>拦截规则（命中即失败，优先级最高）</label>
+      <div id="ag-blockers"></div>
+      <button class="btn ghost small" onclick="App.addBlockerRow()" style="margin-top:6px">+ 加一条拦截规则</button>
+    </div>
+
+    <div id="ag-msg" class="login-msg"></div>
+    <div style="display:flex;gap:10px;margin-top:16px">
+      <button class="btn primary" style="flex:1" onclick="App.saveNewAgent()">保存并启用</button>
+      <button class="btn ghost" onclick="App.closeAgentGuide()">取消</button>
     </div>
   </div>
 </div>

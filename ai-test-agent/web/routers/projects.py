@@ -93,8 +93,65 @@ def list_agents(db: Session = Depends(get_session), user: dict = Depends(require
             "enabled": row.enabled if row else True,
             "model": row.model if row else "mock",
             "harness": row.harness if row else spec.harness_default,
+            "runner_kind": (row.runner_kind if row else "builtin"),
+            "rule_config": (row.rule_config if row and row.runner_kind == "rule" else None),
         })
     return out
+
+
+@router.post("/agents")
+def create_agent(body: dict, db: Session = Depends(get_session),
+                 user: dict = Depends(require_role("agent", "w"))):
+    """UI 配置型 Agent：只允许创建 rule 型（HTTP 检查规则），不开放凭空造代码能力。"""
+    name = (body.get("name") or "").strip()
+    if not name or len(name) > 64:
+        raise HTTPException(400, "Agent 名称必填且不超过 64 字符")
+    from agents.registry import build_registry
+    if name in build_registry():
+        raise HTTPException(409, f"Agent 名 {name!r} 已存在（内置或已配置），请换一个名字")
+    if db.query(AgentConfig).filter_by(name=name).first():
+        raise HTTPException(409, f"Agent 名 {name!r} 已存在")
+
+    rules = body.get("rules") or []
+    blockers = body.get("blockers") or []
+    if not isinstance(rules, list) or not rules:
+        raise HTTPException(400, "至少配置一条检查规则")
+    # 简易校验：每条 rule 必须有 url
+    for i, r in enumerate(rules):
+        if not r.get("url"):
+            raise HTTPException(400, f"第 {i+1} 条规则缺少 URL")
+
+    rule_config = {
+        "description": (body.get("description") or "")[:200],
+        "rule_type": body.get("rule_type") or "http",
+        "rules": rules,
+        "blockers": blockers,
+    }
+    a = AgentConfig(
+        name=name,
+        enabled=bool(body.get("enabled", True)),
+        model=body.get("model") or "mock",
+        harness=body.get("harness") or {},
+        runner_kind="rule",
+        rule_config=rule_config,
+    )
+    db.add(a)
+    db.commit()
+    return {"id": a.id, "name": a.name, "runner_kind": "rule", "rule_config": rule_config, "enabled": a.enabled}
+
+
+@router.delete("/agents/{agent_id}")
+def delete_agent(agent_id: int, db: Session = Depends(get_session),
+                 user: dict = Depends(require_role("agent", "w"))):
+    """删除 UI 配置型 Agent；内置代码 Agent 不可删。"""
+    a = db.get(AgentConfig, agent_id)
+    if a is None:
+        raise HTTPException(404, "Agent 不存在")
+    if a.runner_kind != "rule":
+        raise HTTPException(400, f"{a.name} 是内置 Agent，不可删除；如需停用请关闭开关")
+    db.delete(a)
+    db.commit()
+    return {"deleted": a.name}
 
 
 @router.put("/agents/{agent_id}")

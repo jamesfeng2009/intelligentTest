@@ -562,11 +562,17 @@ const App = {
       if (!list.length) { await this.api('/api/agents/seed', { method:'POST' }); list = await this.api('/api/agents'); }
       const cards = (list||[]).map(a => `<div class="card" style="margin-bottom:12px">
         <div style="display:flex;justify-content:space-between;align-items:center">
-          <h3 style="margin:0">${a.name} <span class="tag ${a.enabled?'green':'gray'}">${a.enabled?'启用':'停用'}</span></h3>
-          <div><label class="switch"><input type="checkbox" ${a.enabled?'checked':''} onchange="App.toggleAgent(${a.id}, this.checked)"> 启用</label></div>
+          <h3 style="margin:0">${a.name}
+            ${a.runner_kind === 'rule' ? '<span class="tag blue">配置型</span>' : ''}
+            <span class="tag ${a.enabled?'green':'gray'}">${a.enabled?'启用':'停用'}</span></h3>
+          <div style="display:flex;gap:8px;align-items:center">
+            ${a.runner_kind === 'rule' ? `<button class="btn ghost small" onclick="App.deleteAgent(${a.id})">删除</button>` : ''}
+            <label class="switch"><input type="checkbox" ${a.enabled?'checked':''} onchange="App.toggleAgent(${a.id}, this.checked)"> 启用</label>
+          </div>
         </div>
         <div class="muted" style="margin-top:8px">模型：${a.model||'mock'} · Harness 约束：</div>
         <div class="pill-row">${Object.entries(a.harness||{}).map(([k,v]) => `<span class="tag gray">${k}: ${Array.isArray(v)?v.join('/'):v}</span>`).join('')||'<span class="tag gray">默认约束</span>'}</div>
+        ${a.runner_kind === 'rule' && a.rule_config ? `<div class="muted" style="margin-top:6px;font-size:12px">规则：${(a.rule_config.rules||[]).length} 条校验 / ${(a.rule_config.blockers||[]).length} 条拦截</div>` : ''}
       </div>`).join('');
       const names = (list||[]).map(a=>a.name).join(' / ');
       const onboarding = `
@@ -583,26 +589,95 @@ const App = {
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
   async toggleAgent(id, enabled) { await this.api('/api/agents/' + id, { method:'PUT', body:JSON.stringify({ enabled }) }); },
+  async deleteAgent(id) {
+    if (!confirm('确认删除这个配置型 Agent？')) return;
+    await this.api('/api/agents/' + id, { method: 'DELETE' });
+    this.renderAgents(document.getElementById('view'));
+  },
 
-  /* ============ 接入新 Agent 指南 ============ */
+  /* ============ 接入新 Agent（配置型规则） ============ */
   openAgentGuide() {
-    document.getElementById('agentguide-body').innerHTML = `
-      <p>Agent 是<b>带代码的执行组件</b>（要实现 <code>run()</code>、接新执行器/状态机），空壳在 UI 上建出来也跑不起来。新能力走代码注册 + 评审，<b>不开放 UI 自助创建</b>；但已做到复制模板即接入：</p>
-      <ol>
-        <li><b>复制模板</b>：<code>cp agents/templates/example_smoke.py agents/perf_tester.py</code></li>
-        <li><b>改三处 + 写业务</b>：在 <code>@register_agent(...)</code> 上改 <code>name / kind / state</code>；在 <code>run(task, plan, rag_context="")</code> 里写业务，返回 <code>{summary, results:[{name, status}]}</code>。</li>
-        <li><b>一键自检</b>：<code>python3 tools/check_agent.py perf</code>，全绿即可提 PR。</li>
-      </ol>
-      <p>提 PR 后由部署方注册，所有项目立即可用、可被 Harness 统一约束。</p>
-      <div class="hint" style="margin-top:10px">判断你要做的是不是新能力：</div>
-      <ul style="margin:6px 0 6px 20px;font-size:13px">
-        <li>只是换模型 / 调阈值 / 改提示词 → <b>派生实例</b>，不用新 Agent；</li>
-        <li>要接新执行器、新协议、新状态机节点 → 走上面三步新建 Agent。</li>
-      </ul>
-      <p class="muted" style="margin-top:8px">业务方需要新测试能力（性能/兼容性/新协议）请提需求给平台研发评估。详见 <code>agents/README.md</code>。</p>`;
+    document.getElementById('ag-name').value = '';
+    document.getElementById('ag-desc').value = '';
+    document.getElementById('ag-msg').textContent = '';
+    document.getElementById('ag-rules').innerHTML = '';
+    document.getElementById('ag-blockers').innerHTML = '';
+    this.addRuleRow();
+    this.addBlockerRow();
     document.getElementById('agentguide-mask').style.display = 'flex';
   },
   closeAgentGuide() { document.getElementById('agentguide-mask').style.display = 'none'; },
+
+  addRuleRow() {
+    const div = document.createElement('div');
+    div.className = 'ag-row';
+    div.innerHTML = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">
+        <input class="ipt ag-r-name" placeholder="规则名，如 健康检查" style="width:120px">
+        <select class="ipt ag-r-method" style="width:80px">
+          <option>GET</option><option>POST</option><option>HEAD</option>
+        </select>
+        <input class="ipt ag-r-url" placeholder="https://example.com/healthz" style="flex:1;min-width:180px">
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">
+        <input class="ipt ag-r-status" placeholder="期望状态码 200" style="width:130px" value="200">
+        <input class="ipt ag-r-must" placeholder="响应必须包含（可空）" style="flex:1">
+        <input class="ipt ag-r-not" placeholder="响应不应包含（可空）" style="flex:1">
+        <input class="ipt ag-r-timeout" placeholder="超时ms 5000" style="width:110px" value="5000">
+        <button class="btn ghost small" onclick="this.parentElement.parentElement.remove()">删</button>
+      </div>`;
+    document.getElementById('ag-rules').appendChild(div);
+  },
+  addBlockerRow() {
+    const div = document.createElement('div');
+    div.className = 'ag-row';
+    div.innerHTML = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">
+        <input class="ipt ag-b-name" placeholder="拦截名，如 5xx 拦截" style="width:140px">
+        <input class="ipt ag-b-text" placeholder="匹配关键字（可空）" style="flex:1">
+        <input class="ipt ag-b-status" placeholder="状态码 ≥（可空，如 500）" style="width:160px">
+        <button class="btn ghost small" onclick="this.parentElement.parentElement.remove()">删</button>
+      </div>`;
+    document.getElementById('ag-blockers').appendChild(div);
+  },
+
+  async saveNewAgent() {
+    const name = document.getElementById('ag-name').value.trim();
+    const desc = document.getElementById('ag-desc').value.trim();
+    const msg = document.getElementById('ag-msg');
+    if (!name) { msg.textContent = '请填 Agent 名称'; return; }
+
+    const rules = [...document.querySelectorAll('#ag-rules .ag-row')].map(row => ({
+      name: row.querySelector('.ag-r-name').value.trim(),
+      url: row.querySelector('.ag-r-url').value.trim(),
+      method: row.querySelector('.ag-r-method').value,
+      expected_status: parseInt(row.querySelector('.ag-r-status').value) || 200,
+      must_contain: row.querySelector('.ag-r-must').value.trim(),
+      must_not_contain: row.querySelector('.ag-r-not').value.trim(),
+      timeout_ms: parseInt(row.querySelector('.ag-r-timeout').value) || 5000,
+    })).filter(r => r.url);
+    if (!rules.length) { msg.textContent = '至少一条有效校验规则（需填 URL）'; return; }
+
+    const blockers = [...document.querySelectorAll('#ag-blockers .ag-row')].map(row => ({
+      name: row.querySelector('.ag-b-name').value.trim(),
+      match_text: row.querySelector('.ag-b-text').value.trim(),
+      match_status_min: parseInt(row.querySelector('.ag-b-status').value) || 0,
+    })).filter(b => b.match_text || b.match_status_min);
+
+    try {
+      await this.api('/api/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          name, description: desc, rule_type: 'http',
+          rules, blockers, enabled: true, model: 'mock',
+        }),
+      });
+      this.closeAgentGuide();
+      this.renderAgents(document.getElementById('view'));
+    } catch (e) {
+      msg.textContent = '保存失败：' + e.message;
+    }
+  },
 
   /* ============ 知识库 RAG ============ */
   async renderKnowledge(el) {
