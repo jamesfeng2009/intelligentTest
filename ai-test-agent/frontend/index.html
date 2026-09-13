@@ -95,6 +95,17 @@
   </div>
 </div>
 
+<!-- 接入新 Agent 指南弹窗（只读说明） -->
+<div id="agentguide-mask" class="modal-mask" style="display:none" onclick="if(event.target===this)App.closeAgentGuide()">
+  <div class="modal-card" style="max-width:560px">
+    <h3>如何接入一个新 Agent</h3>
+    <div id="agentguide-body" class="onb-body" style="margin-top:10px"></div>
+    <div style="display:flex;gap:10px;margin-top:16px;justify-content:flex-end">
+      <button class="btn ghost" onclick="App.closeAgentGuide()">关闭</button>
+    </div>
+  </div>
+</div>
+
 <script src="assets/app.js"></script>
 </body>
 </html>

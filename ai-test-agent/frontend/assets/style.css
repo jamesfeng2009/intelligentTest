@@ -120,6 +120,14 @@ tr:hover td { background:#f8fafc; }
 .llmkey-advanced[open] summary::before { content:'▾ '; }
 .llmkey-advanced summary:hover { text-decoration:underline; }
 
+/* Agent 管理：接入新能力指引 */
+.agent-onboarding { margin-top:10px; border-top:1px dashed #e5e7eb; padding-top:10px; }
+.agent-onboarding > summary { cursor:pointer; color:#0f766e; font-weight:600; font-size:13px; user-select:none; }
+.agent-onboarding > summary:hover { text-decoration:underline; }
+.onb-body { font-size:13px; color:#374151; line-height:1.7; }
+.onb-body ol, .onb-body ul { margin:6px 0 6px 22px; }
+.onb-body code { background:#f1f5f9; padding:1px 6px; border-radius:4px; font-size:12px; font-family:ui-monospace,Menlo,Consolas,monospace; color:#be185d; }
+
 /* ===== 移动端适配（≤768px）===== */
 @media (max-width:768px) {
   /* 布局：侧边栏变顶部横条 + 菜单横向滚动 */

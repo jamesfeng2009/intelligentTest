@@ -568,10 +568,41 @@ const App = {
         <div class="muted" style="margin-top:8px">模型：${a.model||'mock'} · Harness 约束：</div>
         <div class="pill-row">${Object.entries(a.harness||{}).map(([k,v]) => `<span class="tag gray">${k}: ${Array.isArray(v)?v.join('/'):v}</span>`).join('')||'<span class="tag gray">默认约束</span>'}</div>
       </div>`).join('');
-      el.innerHTML = `<div class="card"><h3>Agent 配置与 Harness 约束（T35）</h3><p class="muted">5 个内置 Agent：orchestrator / api / ui / whitebox / verifier。约束（审批点、守卫、步数上限）在此统一配置，运行时由 Harness 强制执行。</p></div>${cards}`;
+      const names = (list||[]).map(a=>a.name).join(' / ');
+      const onboarding = `
+      <div class="card" style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <div>
+            <h3>Agent 配置与 Harness 约束</h3>
+            <p class="muted" style="margin:6px 0 0">当前已注册 ${(list||[]).length} 个 Agent（${names}）。此处可统一启停、标注模型、查看 Harness 约束（审批点/守卫/步数上限），运行时由 Harness 强制执行。</p>
+          </div>
+          <button class="btn primary small" onclick="App.openAgentGuide()">+ 接入新 Agent</button>
+        </div>
+      </div>`;
+      el.innerHTML = onboarding + cards;
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
   async toggleAgent(id, enabled) { await this.api('/api/agents/' + id, { method:'PUT', body:JSON.stringify({ enabled }) }); },
+
+  /* ============ 接入新 Agent 指南 ============ */
+  openAgentGuide() {
+    document.getElementById('agentguide-body').innerHTML = `
+      <p>Agent 是<b>带代码的执行组件</b>（要实现 <code>run()</code>、接新执行器/状态机），空壳在 UI 上建出来也跑不起来。新能力走代码注册 + 评审，<b>不开放 UI 自助创建</b>；但已做到复制模板即接入：</p>
+      <ol>
+        <li><b>复制模板</b>：<code>cp agents/templates/example_smoke.py agents/perf_tester.py</code></li>
+        <li><b>改三处 + 写业务</b>：在 <code>@register_agent(...)</code> 上改 <code>name / kind / state</code>；在 <code>run(task, plan, rag_context="")</code> 里写业务，返回 <code>{summary, results:[{name, status}]}</code>。</li>
+        <li><b>一键自检</b>：<code>python3 tools/check_agent.py perf</code>，全绿即可提 PR。</li>
+      </ol>
+      <p>提 PR 后由部署方注册，所有项目立即可用、可被 Harness 统一约束。</p>
+      <div class="hint" style="margin-top:10px">判断你要做的是不是新能力：</div>
+      <ul style="margin:6px 0 6px 20px;font-size:13px">
+        <li>只是换模型 / 调阈值 / 改提示词 → <b>派生实例</b>，不用新 Agent；</li>
+        <li>要接新执行器、新协议、新状态机节点 → 走上面三步新建 Agent。</li>
+      </ul>
+      <p class="muted" style="margin-top:8px">业务方需要新测试能力（性能/兼容性/新协议）请提需求给平台研发评估。详见 <code>agents/README.md</code>。</p>`;
+    document.getElementById('agentguide-mask').style.display = 'flex';
+  },
+  closeAgentGuide() { document.getElementById('agentguide-mask').style.display = 'none'; },
 
   /* ============ 知识库 RAG ============ */
   async renderKnowledge(el) {
