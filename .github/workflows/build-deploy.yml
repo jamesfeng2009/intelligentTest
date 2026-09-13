@@ -1,0 +1,82 @@
+name: build-deploy (reusable)
+# 可复用发布流水线：构建镜像 → 推 ACR → bump K8s 清单 tag → 双推 Gitee(ArgoCD 主源)/GitHub
+# 项目接入：在本项目 .github/workflows/ci.yml 中 uses 本文件 + 传 4 个参数即可（见 ci.yml 示例）
+# 约定：Gitee 是 ArgoCD 唯一主源；ACR 阿里云个人版实例（华东2上海）与命名空间凭据走 GitHub Secrets
+on:
+  workflow_call:
+    inputs:
+      app_name: # 镜像名与清单 image 后缀，如 intelligent-test
+        required: true
+        type: string
+      dockerfile_dir: # Dockerfile 所在目录（构建上下文），如 ai-test-agent
+        required: true
+        type: string
+      manifest_path: # 镜像 tag 所在 K8s 清单文件，bump 目标
+        required: true
+        type: string
+      gitee_repo: # Gitee 镜像仓库名（jamesfeng_2009/<gitee_repo>）
+        required: true
+        type: string
+      acr_registry:
+        required: false
+        type: string
+        default: crpi-w8stgy0ei3hb3sc5.cn-shanghai.personal.cr.aliyuncs.com
+    secrets:
+      ACR_NAMESPACE:
+        required: true
+      ACR_USERNAME:
+        required: true
+      ACR_PASSWORD:
+        required: true
+      GITEE_USERNAME:
+        required: true
+      GITEE_TOKEN:
+        required: true
+
+permissions:
+  contents: write # 允许提交镜像版本号变更
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 完整历史：浅克隆 commit 后推 Gitee 会被拒（shallow update not allowed）
+
+      - name: Set version
+        run: echo "VERSION=$(date +%Y%m%d%H%M%S)-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - name: Login ACR
+        run: docker login "${{ inputs.acr_registry }}" -u "${{ secrets.ACR_USERNAME }}" -p "${{ secrets.ACR_PASSWORD }}"
+
+      - name: Build & push image
+        run: |
+          IMAGE="${{ inputs.acr_registry }}/${{ secrets.ACR_NAMESPACE }}/${{ inputs.app_name }}"
+          docker build -t "$IMAGE:$VERSION" -t "$IMAGE:latest" "${{ inputs.dockerfile_dir }}"
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
+
+      - name: Bump manifest image tag
+        run: |
+          sed -i "s|image: .*${{ inputs.app_name }}:.*|image: ${{ inputs.acr_registry }}/${{ secrets.ACR_NAMESPACE }}/${{ inputs.app_name }}:$VERSION|" \
+            "${{ inputs.manifest_path }}"
+          git diff --stat
+
+      - name: Commit manifest change
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "${{ inputs.manifest_path }}"
+          git commit -m "ci: ${{ inputs.app_name }} -> $VERSION [skip ci]"
+
+      # ArgoCD 主源是 Gitee（京东云节点拉 Gitee 比拉 GitHub 稳），先推 Gitee 触发同步
+      - name: Push manifests to Gitee (ArgoCD source)
+        run: |
+          git remote add gitee "https://${{ secrets.GITEE_USERNAME }}:${{ secrets.GITEE_TOKEN }}@gitee.com/${{ secrets.GITEE_USERNAME }}/${{ inputs.gitee_repo }}.git"
+          git push gitee HEAD:main
+
+      # GitHub 自身也保持清单最新（镜像仓）。GITHUB_TOKEN 的 push 不会再次触发本 workflow（防循环）
+      - name: Push manifests to GitHub
+        run: git push origin HEAD:main

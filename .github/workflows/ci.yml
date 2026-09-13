@@ -1,65 +1,28 @@
 name: intelligent-test CICD
 # 触发：平台源码/部署清单/本文件变更，或手动触发
+# 流水线本体在 build-deploy.yml（可复用模板，新项目复制本文件改 4 个参数即可接入）
 on:
   push:
     branches: [main]
     paths:
       - "ai-test-agent/**"
       - "k8s/**"
-      - ".github/workflows/ci.yml"
+      - ".github/workflows/**"
   workflow_dispatch:
 
 permissions:
-  contents: write # 允许 CI 提交镜像版本号变更
+  contents: write
 
 concurrency:
   group: intelligent-test
   cancel-in-progress: false
 
-env:
-  ACR_REGISTRY: crpi-w8stgy0ei3hb3sc5.cn-shanghai.personal.cr.aliyuncs.com # 阿里云 ACR 个人版实例（华东2上海，与 demo-app 同实例）
-
 jobs:
   build-and-deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # 完整历史：浅克隆 commit 后推 Gitee 会被拒（shallow update not allowed）
-
-      - name: Set version
-        run: echo "VERSION=$(date +%Y%m%d%H%M%S)-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-
-      - name: Login ACR
-        run: docker login "$ACR_REGISTRY" -u "${{ secrets.ACR_USERNAME }}" -p "${{ secrets.ACR_PASSWORD }}"
-
-      - name: Build & push image
-        run: |
-          IMAGE="$ACR_REGISTRY/${{ secrets.ACR_NAMESPACE }}/intelligent-test"
-          docker build -t "$IMAGE:$VERSION" -t "$IMAGE:latest" ai-test-agent
-          docker push "$IMAGE:$VERSION"
-          docker push "$IMAGE:latest"
-
-      - name: Bump manifest image tag
-        run: |
-          sed -i "s|image: .*intelligent-test:.*|image: $ACR_REGISTRY/${{ secrets.ACR_NAMESPACE }}/intelligent-test:$VERSION|" \
-            k8s/base/deployment.yaml
-          git diff --stat
-
-      - name: Commit manifest change
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add k8s/base/deployment.yaml
-          git commit -m "ci: intelligent-test -> $VERSION [skip ci]"
-
-      # ArgoCD 主源是 Gitee（京东云节点拉 Gitee 比拉 GitHub 稳），先推 Gitee 触发同步
-      - name: Push manifests to Gitee (ArgoCD source)
-        run: |
-          git remote add gitee "https://${{ secrets.GITEE_USERNAME }}:${{ secrets.GITEE_TOKEN }}@gitee.com/${{ secrets.GITEE_USERNAME }}/intelligentTest.git"
-          git push gitee HEAD:main
-
-      # GitHub 自身也保持清单最新（镜像仓）。GITHUB_TOKEN 的 push 不会再次触发本 workflow（防循环）
-      - name: Push manifests to GitHub
-        run: git push origin HEAD:main
+    uses: ./.github/workflows/build-deploy.yml
+    with:
+      app_name: intelligent-test
+      dockerfile_dir: ai-test-agent
+      manifest_path: k8s/base/deployment.yaml
+      gitee_repo: intelligentTest
+    secrets: inherit
