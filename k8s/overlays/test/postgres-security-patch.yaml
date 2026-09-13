@@ -1,0 +1,14 @@
+# test PG：置空 securityContext（与生产 cn/eu 一致：官方镜像 entrypoint 需 root 起，
+# gosu 降权跑 postgres。runAsNonRoot 对 PG 官方镜像不可行）
+# 注意：调度 nodeSelector 已随阶段2 移除（k3s-test 单节点无节点标签）
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  template:
+    spec:
+      securityContext: null
+      containers:
+        - name: postgres
+          securityContext: null

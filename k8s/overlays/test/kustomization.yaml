@@ -15,4 +15,9 @@ patches:
     target:
       kind: Service
       name: intelligent-test
-  # 测试集群（k3s-test 单节点）无节点标签，不需要调度 patch
+  # 测试集群（k3s-test 单节点）无节点标签，不需要调度 patch；
+  # PG securityContext 置空仍需保留（官方镜像 entrypoint 需 root）
+  - path: postgres-security-patch.yaml
+    target:
+      kind: StatefulSet
+      name: postgres
