@@ -85,15 +85,18 @@ def storage_get(key: str):
 if FRONTEND_DIR.is_dir():
     _static = StaticFiles(directory=str(FRONTEND_DIR), html=True)
 
-    # 跨境/弱网优化：静态资源带缓存头（文件名无 hash，1 天足够）；
-    # HTML 入口不缓存，保证发版后立即生效
+    # 静态资源缓存策略：
+    # - index.html 永远协商缓存（no-cache），保证发版入口立即生效
+    # - /assets/* 也是 no-cache（协商缓存，带 ETag）：文件名无内容 hash，
+    #   强缓存会导致发版后用户继续跑旧 app.js（如 #/cases 落到 dashboard 的 bug）；
+    #   文件未变时浏览器仍走 304，body 为空，弱网开销可忽略
     @app.middleware("http")
     async def _static_cache_header(request, call_next):
         response = await call_next(request)
         if request.scope.get("route") is None:  # StaticFiles 挂载不走 route，命中即静态
             path = request.url.path
             if path.startswith("/assets/"):
-                response.headers["Cache-Control"] = "public, max-age=86400"
+                response.headers["Cache-Control"] = "no-cache"
             elif "." not in path.rsplit("/", 1)[-1] or path == "/" or path.endswith(".html"):
                 response.headers["Cache-Control"] = "no-cache"
         return response
