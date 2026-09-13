@@ -15,12 +15,4 @@ patches:
     target:
       kind: Service
       name: intelligent-test
-  # 节点锁定：镜像/数据卷节点依赖，与 cn 生产同节点（PG 数据卷需节点侧 chown 预处理）
-  - path: deployment-patch.yaml
-    target:
-      kind: Deployment
-      name: intelligent-test
-  - path: postgres-patch.yaml
-    target:
-      kind: StatefulSet
-      name: postgres
+  # 测试集群（k3s-test 单节点）无节点标签，不需要调度 patch
