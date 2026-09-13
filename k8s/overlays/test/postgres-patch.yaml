@@ -1,5 +1,5 @@
-# test PG：调度锁腾讯 + fsGroup 999（kubelet 自动 chown emptyDir/PVC 卷，
-# 解决 non-root PG initdb chmod 失败——生产 cn/eu 是 overlay 置空 securityContext 靠 root 起，test 保持真加固）
+# test PG：调度锁腾讯 + 置空 securityContext（与生产 cn/eu 一致：官方镜像 entrypoint 需 root 起，
+# gosu 降权跑 postgres uid 999；数据卷 owner 已手动 chown。runAsNonRoot 对 PG 官方镜像不可行）
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -9,5 +9,7 @@ spec:
     spec:
       nodeSelector:
         cloud: tencent
-      securityContext:
-        fsGroup: 999
+      securityContext: null
+      containers:
+        - name: postgres
+          securityContext: null
