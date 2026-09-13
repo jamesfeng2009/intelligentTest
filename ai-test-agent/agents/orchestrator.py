@@ -27,8 +27,15 @@ logger = get_logger("orchestrator")
 
 
 class Orchestrator:
-    def __init__(self, llm: BaseLLM | None = None, auto_approve: bool = True) -> None:
-        self.llm = llm or create_llm()
+    def __init__(self, llm: BaseLLM | None = None, auto_approve: bool = True,
+                 llm_overrides: dict | None = None) -> None:
+        # 用户自填 LLM 配置（api_key/base_url/model），供主模型与内部评审模型统一使用
+        self.llm_overrides = llm_overrides or {}
+        self.llm = llm or create_llm(
+            api_key_override=self.llm_overrides.get("api_key"),
+            base_url_override=self.llm_overrides.get("base_url"),
+            model_override=self.llm_overrides.get("model"),
+        )
         self.auto_approve = auto_approve
         self.sm = StateMachine()
         self.artifacts: ArtifactManager | None = None
@@ -223,7 +230,12 @@ class Orchestrator:
             from .functional_reviewer import FunctionalReviewer
 
             self.sm.transition(State.CASE_REVIEW, "B 模型独立评审功能用例")
-            review_llm = create_llm(role="review")   # B 模型；未配置时回退主模型/mock
+            review_llm = create_llm(
+                role="review",   # B 模型；未配置独立 B 模型时回退主模型/mock
+                api_key_override=self.llm_overrides.get("api_key"),
+                base_url_override=self.llm_overrides.get("base_url"),
+                model_override=self.llm_overrides.get("model"),
+            )
             reviewer = FunctionalReviewer(review_llm, self.artifacts, generator_llm=self.llm)
             endpoints = self._load_endpoints()
             rev = reviewer.run(self.task, self._plan, gen["cases"], endpoints)

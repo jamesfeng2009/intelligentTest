@@ -114,6 +114,11 @@ tr:hover td { background:#f8fafc; }
 .modal-mask { position:fixed; inset:0; background:rgba(15,23,42,.55); display:flex; align-items:center; justify-content:center; z-index:200; padding:20px; }
 .modal-card { background:#fff; border-radius:14px; padding:24px; width:100%; max-width:420px; box-shadow:0 20px 60px rgba(0,0,0,.3); }
 .modal-card h3 { font-size:16px; color:#111827; }
+.llmkey-advanced { margin-top:2px; font-size:13px; }
+.llmkey-advanced summary { cursor:pointer; color:#0f766e; user-select:none; padding:4px 0; list-style:none; }
+.llmkey-advanced summary::before { content:'▸ '; }
+.llmkey-advanced[open] summary::before { content:'▾ '; }
+.llmkey-advanced summary:hover { text-decoration:underline; }
 
 /* ===== 移动端适配（≤768px）===== */
 @media (max-width:768px) {

@@ -2,6 +2,26 @@
 'use strict';
 
 const API_BASE = '';
+
+/* 用户可自填的 LLM 厂商清单（均为 OpenAI 兼容协议：仅 base_url + 模型名不同） */
+const LLM_PROVIDERS = {
+  volc:       { label: '火山引擎豆包（Ark）', base_url: 'https://ark.cn-beijing.volces.com/api/v3',
+                models: ['doubao-pro-32k', 'doubao-pro-128k', 'doubao-lite-32k', 'deepseek-v3-241226', 'deepseek-r1-250120'] },
+  openai:     { label: 'OpenAI', base_url: 'https://api.openai.com/v1',
+                models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'o4-mini'] },
+  deepseek:   { label: 'DeepSeek', base_url: 'https://api.deepseek.com/v1',
+                models: ['deepseek-chat', 'deepseek-reasoner'] },
+  moonshot:   { label: 'Moonshot（Kimi）', base_url: 'https://api.moonshot.cn/v1',
+                models: ['kimi-k2-0905-preview', 'moonshot-v1-8k', 'moonshot-v1-32k'] },
+  qwen:       { label: '阿里云通义千问', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                models: ['qwen-plus', 'qwen-max', 'qwen-turbo', 'qwen3-235b-a22b'] },
+  zhipu:      { label: '智谱 GLM', base_url: 'https://open.bigmodel.cn/api/paas/v4',
+                models: ['glm-4-plus', 'glm-4-air', 'glm-4-flash', 'glm-4.5'] },
+  openrouter: { label: 'OpenRouter', base_url: 'https://openrouter.ai/api/v1',
+                models: ['openai/gpt-4o-mini', 'anthropic/claude-3.5-sonnet', 'google/gemini-2.0-flash-exp'] },
+  custom:     { label: '自定义（OpenAI 兼容）', base_url: '', models: [] },
+};
+
 const App = {
   token: localStorage.getItem('at_token') || '',
   user: null,
@@ -42,22 +62,75 @@ const App = {
 
   /* ============ LLM API Key（用户自填，仅存本浏览器）============ */
   llmKey() { return localStorage.getItem('at_llm_key') || ''; },
+  llmSettings() {
+    return {
+      key: localStorage.getItem('at_llm_key') || '',
+      provider: localStorage.getItem('at_llm_provider') || 'volc',
+      model: localStorage.getItem('at_llm_model') || '',
+      baseUrl: localStorage.getItem('at_llm_base_url') || '',
+    };
+  },
+  /* 提交任务时随请求带上的 LLM 配置（无 key 则整体回退系统配置） */
+  llmPayload() {
+    const s = this.llmSettings();
+    if (!s.key) return { llm_api_key: null, llm_base_url: null, llm_model: null };
+    const prov = LLM_PROVIDERS[s.provider] || LLM_PROVIDERS.custom;
+    return {
+      llm_api_key: s.key,
+      llm_base_url: (s.baseUrl || '').trim() || (prov.base_url || null),
+      llm_model: (s.model || '').trim() || null,
+    };
+  },
+  /* 按厂商刷新模型候选下拉 */
+  _renderLLMModels(providerKey) {
+    const prov = LLM_PROVIDERS[providerKey] || LLM_PROVIDERS.custom;
+    const dl = document.getElementById('llmkey-models');
+    dl.innerHTML = (prov.models || []).map(m => `<option value="${m}">`).join('');
+  },
+  onLLMProviderChange() {
+    const pk = document.getElementById('llmkey-provider').value;
+    const prov = LLM_PROVIDERS[pk] || LLM_PROVIDERS.custom;
+    this._renderLLMModels(pk);
+    // 切换厂商时带入其默认网关地址；custom 留空由用户自填
+    document.getElementById('llmkey-baseurl').value = prov.base_url || '';
+    // 模型框为空则自动填该厂商第一个常用模型
+    const modelInput = document.getElementById('llmkey-model');
+    if (!modelInput.value && prov.models && prov.models.length) {
+      modelInput.value = prov.models[0];
+    }
+  },
   openLLMKey() {
-    document.getElementById('llmkey-input').value = this.llmKey();
+    const s = this.llmSettings();
+    document.getElementById('llmkey-provider').value = LLM_PROVIDERS[s.provider] ? s.provider : 'custom';
+    this._renderLLMModels(document.getElementById('llmkey-provider').value);
+    document.getElementById('llmkey-model').value = s.model;
+    document.getElementById('llmkey-baseurl').value = s.baseUrl;
+    document.getElementById('llmkey-input').value = s.key;
     document.getElementById('llmkey-msg').textContent = '';
     document.getElementById('llmkey-mask').style.display = 'flex';
   },
   closeLLMKey() { document.getElementById('llmkey-mask').style.display = 'none'; },
   saveLLMKey() {
-    const v = document.getElementById('llmkey-input').value.trim();
-    if (!v) { document.getElementById('llmkey-msg').textContent = '请输入 Key；或点「清除」使用系统配置'; return; }
-    localStorage.setItem('at_llm_key', v);
-    document.getElementById('llmkey-msg').textContent = '已保存，之后的测试将使用你的 Key（仅存本浏览器）';
-    setTimeout(() => this.closeLLMKey(), 900);
+    const key = document.getElementById('llmkey-input').value.trim();
+    const model = document.getElementById('llmkey-model').value.trim();
+    const baseUrl = document.getElementById('llmkey-baseurl').value.trim();
+    const provider = document.getElementById('llmkey-provider').value;
+    const msg = document.getElementById('llmkey-msg');
+    if (!key) { msg.textContent = '请输入 Key；或点「清除」使用系统配置'; return; }
+    if (!model) { msg.textContent = '请选择或输入模型名'; return; }
+    localStorage.setItem('at_llm_key', key);
+    localStorage.setItem('at_llm_provider', provider);
+    localStorage.setItem('at_llm_model', model);
+    localStorage.setItem('at_llm_base_url', baseUrl);
+    const prov = LLM_PROVIDERS[provider] || LLM_PROVIDERS.custom;
+    msg.textContent = `已保存：${prov.label} · ${model}（仅存本浏览器）`;
+    setTimeout(() => this.closeLLMKey(), 1100);
   },
   clearLLMKey() {
-    localStorage.removeItem('at_llm_key');
+    ['at_llm_key', 'at_llm_provider', 'at_llm_model', 'at_llm_base_url'].forEach(k => localStorage.removeItem(k));
     document.getElementById('llmkey-input').value = '';
+    document.getElementById('llmkey-model').value = '';
+    document.getElementById('llmkey-baseurl').value = '';
     document.getElementById('llmkey-msg').textContent = '已清除，测试将使用系统配置的 Key';
     setTimeout(() => this.closeLLMKey(), 900);
   },
@@ -286,7 +359,7 @@ const App = {
       requirement: document.getElementById('tw-req').value.trim(),
       scope,
       meta: {},
-      llm_api_key: this.llmKey() || null,
+      ...this.llmPayload(),
     };
     const btn = event.target; btn.disabled = true; btn.textContent = '已提交…';
     try {
@@ -419,7 +492,7 @@ const App = {
         <div class="card"><h3>执行报告</h3><table><thead><tr><th>报告ID</th><th>类型</th><th>通过率</th><th>百分比</th><th>操作</th></tr></thead><tbody>${reportRows}</tbody></table></div>`;
     } catch (e) { el.innerHTML = `<div class="alert">${this.esc(e.message)}</div>`; }
   },
-  async retryTask(id) { await this.api('/api/tasks/' + id + '/retry', { method:'POST', body:JSON.stringify({ llm_api_key: this.llmKey() || null }) }); location.reload(); },
+  async retryTask(id) { await this.api('/api/tasks/' + id + '/retry', { method:'POST', body:JSON.stringify({ ...this.llmPayload() }) }); location.reload(); },
 
   /* ============ 报告列表 ============ */
   async renderReports(el) {

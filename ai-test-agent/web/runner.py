@@ -100,10 +100,13 @@ def _stop(proc: subprocess.Popen | None) -> None:
 
 
 def run_task(requirement: str, task_type: str, meta: dict | None = None,
-             llm_api_key: str | None = None) -> dict:
+             llm_api_key: str | None = None,
+             llm_base_url: str | None = None,
+             llm_model: str | None = None) -> dict:
     """同步执行一个任务，返回统一结果 dict。被 queue worker 在独立线程中调用。
 
-    llm_api_key：用户自填 Key（前端弹窗传入，不入库），非空时覆盖默认 Key。"""
+    用户自填 LLM 配置（前端弹窗传入，不入库，仅本次任务生效）：
+    llm_api_key / llm_base_url / llm_model。提供 Key 时走用户额度。"""
     from core.llm import create_llm
     from core.models import TestPlan, TestTask
     from harness.artifacts import ArtifactManager
@@ -140,10 +143,14 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
         if task_type == "orchestrator":
             from agents.orchestrator import Orchestrator
 
-            out = Orchestrator(auto_approve=True).run(task)
+            out = Orchestrator(
+                auto_approve=True,
+                llm_overrides={"api_key": llm_api_key, "base_url": llm_base_url, "model": llm_model},
+            ).run(task)
             return _normalize_orchestrator_out(out, task)
         else:
-            llm = create_llm(api_key_override=llm_api_key)
+            llm = create_llm(api_key_override=llm_api_key,
+                             base_url_override=llm_base_url, model_override=llm_model)
             artifacts = ArtifactManager(task.task_id)
             plan = TestPlan(scope=plan_spec["scope"], strategy=plan_spec["strategy"],
                             risk_points=plan_spec["risk_points"], scenarios=[], estimates={})
@@ -164,7 +171,8 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
 
                 endpoints = parse_openapi(meta.get("openapi_path") or str(PROJECT / "examples" / "openapi_demo.yaml"))
                 gen = FunctionalTester(llm, artifacts).run(task, plan)
-                review_llm = create_llm(role="review", api_key_override=llm_api_key)   # B 模型
+                review_llm = create_llm(role="review", api_key_override=llm_api_key,
+                                        base_url_override=llm_base_url, model_override=llm_model)   # B 模型
                 rev = FunctionalReviewer(review_llm, artifacts, generator_llm=llm).run(task, plan, gen["cases"], endpoints)
                 result = {"summary": f"{gen['summary']}；{rev['summary']}", "results": [],
                           "cases": gen["cases"], "review": rev, "features": gen.get("features", [])}

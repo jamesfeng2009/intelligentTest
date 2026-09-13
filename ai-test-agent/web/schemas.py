@@ -55,6 +55,8 @@ class TaskIn(BaseModel):
     scope: list[str] = ["api", "ui", "whitebox", "functional", "security"]
     meta: dict[str, Any] = Field(default_factory=dict)  # base_url/base_commit/target_commit/repo_path/ui_url
     llm_api_key: str | None = None  # 用户自填 LLM Key（仅本次任务生效，不入库）
+    llm_base_url: str | None = None  # 用户选择的厂商网关地址（OpenAI 兼容），仅本次任务生效
+    llm_model: str | None = None  # 用户指定的模型名，仅本次任务生效
 
 
 class TaskOut(BaseModel):

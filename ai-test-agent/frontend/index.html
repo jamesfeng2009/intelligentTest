@@ -53,7 +53,39 @@
   <div class="modal-card">
     <h3>设置 LLM API Key</h3>
     <p class="hint" style="margin:6px 0 12px">填写你自己的 API Key（OpenAI 兼容），后续测试任务将使用你的 Key 计费，<b>不消耗部署方额度</b>。留空则使用系统配置的 Key。</p>
-    <input id="llmkey-input" class="ipt" type="password" placeholder="sk-…" autocomplete="off">
+
+    <div class="form-row">
+      <label>厂商</label>
+      <select id="llmkey-provider" class="ipt" onchange="App.onLLMProviderChange()">
+        <option value="volc">火山引擎豆包（Ark）</option>
+        <option value="openai">OpenAI</option>
+        <option value="deepseek">DeepSeek</option>
+        <option value="moonshot">Moonshot（Kimi）</option>
+        <option value="qwen">阿里云通义千问</option>
+        <option value="zhipu">智谱 GLM</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="custom">自定义（OpenAI 兼容）</option>
+      </select>
+    </div>
+
+    <div class="form-row">
+      <label>模型</label>
+      <input id="llmkey-model" class="ipt" list="llmkey-models" placeholder="选择或输入模型名，如 deepseek-chat" autocomplete="off">
+      <datalist id="llmkey-models"></datalist>
+      <div class="hint">可下拉选择常用模型，也可直接输入任意模型名</div>
+    </div>
+
+    <div class="form-row">
+      <label>API Key</label>
+      <input id="llmkey-input" class="ipt" type="password" placeholder="sk-…" autocomplete="off">
+    </div>
+
+    <details id="llmkey-advanced" class="llmkey-advanced">
+      <summary>高级：自定义网关地址（Base URL）</summary>
+      <input id="llmkey-baseurl" class="ipt" placeholder="https://api.example.com/v1" autocomplete="off" style="margin-top:8px">
+      <div class="hint">默认跟随厂商；留空则使用厂商默认地址</div>
+    </details>
+
     <div id="llmkey-msg" class="login-msg"></div>
     <div style="display:flex;gap:10px;margin-top:14px">
       <button class="btn primary" style="flex:1" onclick="App.saveLLMKey()">保存</button>

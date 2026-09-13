@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from .db import SessionLocal
 from .models import Task
 
-_QUEUE: asyncio.Queue[tuple[int, str | None]] | None = None
+_QUEUE: asyncio.Queue[tuple[int, str | None, str | None, str | None]] | None = None
 _WORKER: asyncio.Task | None = None
 _executor = None
 
@@ -39,23 +39,28 @@ def start_worker() -> None:
     async def _loop():
         assert _QUEUE is not None
         while True:
-            task_id, llm_api_key = await _QUEUE.get()
+            task_id, llm_api_key, llm_base_url, llm_model = await _QUEUE.get()
             loop = asyncio.get_running_loop()
-            loop.run_in_executor(_get_executor(), _execute_task, task_id, llm_api_key)
+            loop.run_in_executor(_get_executor(), _execute_task,
+                                 task_id, llm_api_key, llm_base_url, llm_model)
 
     _WORKER = asyncio.create_task(_loop())
 
 
-def enqueue(task_row_id: int, llm_api_key: str | None = None) -> None:
+def enqueue(task_row_id: int, llm_api_key: str | None = None,
+            llm_base_url: str | None = None, llm_model: str | None = None) -> None:
     """把 DB 中的任务提交进队列（worker 未启动则直接线程执行，保证单测可跑）。
-    llm_api_key 为用户自填 Key，仅本次执行有效、不入库。"""
+    llm_api_key/base_url/model 为用户自填配置，仅本次执行有效、不入库。"""
     if _QUEUE is None or _WORKER is None or _WORKER.done():
-        threading.Thread(target=_execute_task, args=(task_row_id, llm_api_key), daemon=True).start()
+        threading.Thread(target=_execute_task,
+                         args=(task_row_id, llm_api_key, llm_base_url, llm_model),
+                         daemon=True).start()
         return
-    _QUEUE.put_nowait((task_row_id, llm_api_key))
+    _QUEUE.put_nowait((task_row_id, llm_api_key, llm_base_url, llm_model))
 
 
-def _execute_task(task_row_id: int, llm_api_key: str | None = None) -> None:
+def _execute_task(task_row_id: int, llm_api_key: str | None = None,
+                  llm_base_url: str | None = None, llm_model: str | None = None) -> None:
     """独立线程执行：读任务 → runner.run_task → 回写状态/报告/指标/Trace。"""
     from . import runner
 
@@ -82,6 +87,8 @@ def _execute_task(task_row_id: int, llm_api_key: str | None = None) -> None:
             task_type=task_row.task_type,
             meta=dict(task_row.meta or {}),
             llm_api_key=llm_api_key,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
         )
         runner.persist_report(db, task_row, normalized, report_type=task_row.task_type)
         trace_log(db, trace_id, "runner", f"{task_row.task_type} 执行完成",

@@ -29,8 +29,9 @@ def create_task(body: TaskIn, db: Session = Depends(get_session),
     db.add(t)
     db.commit()
     db.refresh(t)
-    # 入队执行（返回后异步跑，前端轮询状态）；用户自填 Key 仅随任务传递，不入库
-    queue.enqueue(t.id, llm_api_key=body.llm_api_key)
+    # 入队执行（返回后异步跑，前端轮询状态）；用户自填 LLM 配置仅随任务传递，不入库
+    queue.enqueue(t.id, llm_api_key=body.llm_api_key,
+                  llm_base_url=body.llm_base_url, llm_model=body.llm_model)
     return t
 
 
@@ -66,7 +67,9 @@ def retry_task(task_id: int, body: dict | None = None, db: Session = Depends(get
     t.review_status = "none"
     db.commit()
     key = (body or {}).get("llm_api_key") if isinstance(body, dict) else None
-    queue.enqueue(t.id, llm_api_key=key)
+    base_url = (body or {}).get("llm_base_url") if isinstance(body, dict) else None
+    model = (body or {}).get("llm_model") if isinstance(body, dict) else None
+    queue.enqueue(t.id, llm_api_key=key, llm_base_url=base_url, llm_model=model)
     return t
 
 
