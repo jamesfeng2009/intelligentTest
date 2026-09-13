@@ -1,3 +1,5 @@
+# test PG：调度锁腾讯 + fsGroup 999（kubelet 自动 chown emptyDir/PVC 卷，
+# 解决 non-root PG initdb chmod 失败——生产 cn/eu 是 overlay 置空 securityContext 靠 root 起，test 保持真加固）
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -7,3 +9,5 @@ spec:
     spec:
       nodeSelector:
         cloud: tencent
+      securityContext:
+        fsGroup: 999
