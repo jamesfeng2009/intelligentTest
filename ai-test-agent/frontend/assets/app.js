@@ -532,17 +532,33 @@ const App = {
   async reloadCases() {
     const el = this._casesEl;
     try {
+      // 1) 读取当前筛选值：优先 DOM（用户刚选的），否则用上一次记忆的
+      const cur = (id) => (document.getElementById(id) || {}).value || '';
+      const f = this._cf || { proj:'', type:'', status:'', q:'' };
+      f.proj = cur('csf-proj') || f.proj;
+      f.type = cur('csf-type') || f.type;
+      f.status = cur('csf-status') || f.status;
+      f.q = (document.getElementById('csf-q') || {}).value || f.q;
+      this._cf = f;
+
       const qp = new URLSearchParams();
-      const pf = document.getElementById('csf-proj'); if (pf && pf.value) qp.set('project_id', pf.value);
-      const tf = document.getElementById('csf-type'); if (tf && tf.value) qp.set('case_type', tf.value);
-      const sf = document.getElementById('csf-status'); if (sf && sf.value) qp.set('status', sf.value);
-      const q = document.getElementById('csf-q'); if (q && q.value) qp.set('q', q.value);
+      if (f.proj) qp.set('project_id', f.proj);
+      if (f.type) qp.set('case_type', f.type);
+      if (f.status) qp.set('status', f.status);
+      if (f.q) qp.set('q', f.q);
+
       const [projects, list] = await Promise.all([
         this.api('/api/projects'),
         this.api('/api/cases?' + qp.toString()),
       ]);
       this._caseProjects = projects;
-      this._caseProjectSel = projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+      const projOpts = projects.map(p =>
+        `<option value="${p.id}" ${String(f.proj)===String(p.id)?'selected':''}>${p.name}</option>`).join('');
+      const typeOpts = [['functional','功能'],['api','API'],['ui','UI'],['unit','单测']].map(([v,n]) =>
+        `<option value="${v}" ${f.type===v?'selected':''}>${n}</option>`).join('');
+      const statusOpts = ['draft','ready','enabled','obsolete'].map(s =>
+        `<option value="${s}" ${f.status===s?'selected':''}>${s}</option>`).join('');
+
       const rowHtml = (list||[]).map(c => `<tr>
         <td>#${c.id}</td>
         <td><span class="tag purple">${c.case_type}</span></td>
@@ -555,7 +571,6 @@ const App = {
           <a class="link" href="javascript:void(0)" onclick="App.editCase(${c.id})">编辑</a>
           <a class="link" style="margin-left:6px" href="javascript:void(0)" onclick="App.deleteCase(${c.id})">删除</a>
         </td></tr>`).join('') || '<tr><td colspan="8" class="empty">暂无用例，点「新建用例」或从任务报告「收编」</td></tr>';
-      const fv = (id) => (document.getElementById(id)||{}).value || '';
       el.innerHTML = `
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
@@ -564,17 +579,15 @@ const App = {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
             <select id="csf-proj" class="ipt" style="width:150px" onchange="App.reloadCases()">
-              <option value="">全部项目</option>${this._caseProjectSel}
+              <option value="">全部项目</option>${projOpts}
             </select>
             <select id="csf-type" class="ipt" style="width:120px" onchange="App.reloadCases()">
-              <option value="">全部类型</option>
-              <option value="functional">功能</option><option value="api">API</option><option value="ui">UI</option><option value="unit">单测</option>
+              <option value="">全部类型</option>${typeOpts}
             </select>
             <select id="csf-status" class="ipt" style="width:120px" onchange="App.reloadCases()">
-              <option value="">全部状态</option>
-              <option value="draft">draft</option><option value="ready">ready</option><option value="enabled">enabled</option><option value="obsolete">obsolete</option>
+              <option value="">全部状态</option>${statusOpts}
             </select>
-            <input id="csf-q" class="ipt" style="flex:1;min-width:160px" placeholder="按标题搜索" value="${this.esc(fv('csf-q'))}" onkeydown="if(event.key==='Enter')App.reloadCases()">
+            <input id="csf-q" class="ipt" style="flex:1;min-width:160px" placeholder="按标题搜索" value="${this.esc(f.q)}" onkeydown="if(event.key==='Enter')App.reloadCases()">
             <button class="btn ghost small" onclick="App.reloadCases()">筛选</button>
           </div>
           <div id="case-editor" style="display:none;margin-bottom:14px;border:1px solid #e5e7eb;border-radius:8px;padding:14px;background:#f8fafc"></div>
