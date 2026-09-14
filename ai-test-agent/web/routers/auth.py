@@ -1,13 +1,14 @@
 """认证与 RBAC 权限矩阵（T35：4 角色权限生效）。
 
 角色：admin / qa / developer / viewer
-- 演示模式：内置账号 admin/123456 等，token 为内存签发
-- 生产模式：预留对接 SSO/JWT 的位置
+- 演示模式：内置账号（密码可用 DEMO_PASSWORD 环境变量覆盖，默认 123456），token 为内存签发
+- 生产模式：务必设置 DEMO_PASSWORD 强密码，并预留对接 SSO/JWT 的位置
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import secrets
 import time
 from typing import Callable
@@ -17,12 +18,16 @@ from sqlalchemy.orm import Session
 
 from ..db import get_session
 
+# 演示密码可用环境变量覆盖（部署到非本机环境时务必设置强密码）
+_DEMO_PASSWORD = os.environ.get("DEMO_PASSWORD", "123456")
+_TOKEN_TTL = int(os.environ.get("AUTH_TOKEN_TTL", "86400"))
+
 # 内置账号（演示）：username → (password, role)
 DEMO_USERS = {
-    "admin": ("123456", "admin"),
-    "qa": ("123456", "qa"),
-    "developer": ("123456", "developer"),
-    "viewer": ("123456", "viewer"),
+    "admin": (_DEMO_PASSWORD, "admin"),
+    "qa": (_DEMO_PASSWORD, "qa"),
+    "developer": (_DEMO_PASSWORD, "developer"),
+    "viewer": (_DEMO_PASSWORD, "viewer"),
 }
 
 # 角色 → 可访问的模块（模块: 读/写）
@@ -41,7 +46,7 @@ _TOKENS: dict[str, dict] = {}  # token → {username, role, exp}
 
 def issue_token(username: str) -> str:
     token = secrets.token_urlsafe(24)
-    _TOKENS[token] = {"username": username, "role": DEMO_USERS[username][1], "exp": time.time() + 24 * 3600}
+    _TOKENS[token] = {"username": username, "role": DEMO_USERS[username][1], "exp": time.time() + _TOKEN_TTL}
     return token
 
 

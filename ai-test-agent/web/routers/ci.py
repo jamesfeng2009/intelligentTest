@@ -1,7 +1,9 @@
 """CI/CD 路由（T49-T51）：Webhook 触发规则 / 触发执行 / 结果回流。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from ..db import get_session
@@ -12,12 +14,21 @@ from .auth import require_role
 router = APIRouter()
 
 
-# ---------------- Webhook 接收（无需写权限：外部系统回调） ----------------
+# ---------------- Webhook 接收（签名校验后放行：外部系统回调） ----------------
 @router.post("/ci/webhook")
-def webhook(body: WebhookIn, db: Session = Depends(get_session)):
-    from ci.webhook import dispatch_webhook
+async def webhook(request: Request, db: Session = Depends(get_session)):
+    from ci.webhook import dispatch_webhook, verify_webhook_signature
 
-    return dispatch_webhook(db, body.event, body.repo, body.branch, body.payload)
+    raw = await request.body()
+    error = verify_webhook_signature(request.headers, raw)
+    if error:
+        raise HTTPException(401, error)
+    try:
+        body = json.loads(raw or b"{}")
+    except json.JSONDecodeError:
+        raise HTTPException(400, "请求体不是合法 JSON")
+    return dispatch_webhook(db, str(body.get("event", "")), str(body.get("repo", "")),
+                            str(body.get("branch", "main")), body.get("payload"))
 
 
 # ---------------- 触发规则管理 ----------------

@@ -56,6 +56,21 @@ spec:
                   name: itest-llm-secret
                   key: api-key
                   optional: true
+            # Webhook 签名密钥与演示密码：可选注入（optional: true），未配置时
+            # webhook 签名校验跳过（仅演示/内网）、演示账号使用默认密码 123456
+            # 生产环境务必创建 itest-auth-secret 并配置这两个值
+            - name: AI_TEST_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: itest-auth-secret
+                  key: webhook-secret
+                  optional: true
+            - name: DEMO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: itest-auth-secret
+                  key: demo-password
+                  optional: true
           resources:
             requests:
               cpu: 100m

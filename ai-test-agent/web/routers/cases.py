@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_session
 from ..models import Project, Task, TestCase
-from ..schemas import CaseBatchIn, TestCaseIn, TestCaseOut
+from ..schemas import CaseBatchIn, TestCaseIn, TestCaseOut, TestCaseUpdateIn
 from .auth import get_current_user, require_role
 
 router = APIRouter()
@@ -35,9 +35,15 @@ def _map_raw(raw: dict) -> dict:
 
     description = str(raw.get("description") or raw.get("feature") or "").strip()
     endpoints = raw.get("involved_endpoints") or []
-    if isinstance(endpoints, list) and endpoints:
-        ep_text = "; ".join(f"{e.get('method','')} {e.get('path','')}".strip() for e in endpoints)
-        description = (description + f"（涉及接口：{ep_text}）").strip()
+    if isinstance(endpoints, list):
+        ep_parts = []
+        for e in endpoints:
+            if isinstance(e, dict):
+                ep_parts.append(f"{e.get('method','')} {e.get('path','')}".strip())
+            elif isinstance(e, str) and e.strip():
+                ep_parts.append(e.strip())
+        if ep_parts:
+            description = (description + f"（涉及接口：{'；'.join(ep_parts)}）").strip()
     if raw.get("method") and raw.get("path"):
         steps = [f"{raw['method']} {raw['path']}"] + steps
 
@@ -67,8 +73,9 @@ def list_cases(project_id: int | None = None, case_type: str | None = None,
     if status:
         query = query.filter_by(status=status)
     if q:
-        like = f"%{q}%"
-        query = query.filter(TestCase.title.like(like))
+        # 转义 LIKE 通配符，避免用户输入 % / _ 被当作模式匹配
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        query = query.filter(TestCase.title.like(f"%{escaped}%", escape="\\"))
     return query.limit(200).all()
 
 
@@ -88,16 +95,14 @@ def create_case(body: TestCaseIn, db: Session = Depends(get_session),
 
 
 @router.put("/cases/{case_id}", response_model=TestCaseOut)
-def update_case(case_id: int, body: dict, db: Session = Depends(get_session),
+def update_case(case_id: int, body: TestCaseUpdateIn, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
     c = db.get(TestCase, case_id)
     if c is None:
         raise HTTPException(404, "用例不存在")
-    editable = {"title", "description", "steps", "expected", "automation_ref",
-                "status", "priority", "tags", "case_type"}
-    for k in editable:
-        if k in body:
-            setattr(c, k, body[k])
+    # 仅更新显式提供的字段（Pydantic 已做类型校验）
+    for k, v in body.model_dump(exclude_unset=True, exclude_none=True).items():
+        setattr(c, k, v)
     c.updated_at = datetime.now()
     db.commit()
     db.refresh(c)

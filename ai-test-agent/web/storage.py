@@ -29,6 +29,21 @@ class LocalStorage:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
 
+    def _safe_target(self, key: str) -> Path | None:
+        """把存储 key 解析为 root 内的安全路径。
+
+        任何包含 `..` 段、或 resolve 后逃出 root 的 key 一律返回 None（防路径穿越）。
+        """
+        key = (key or "").lstrip("/")
+        if ".." in key.split("/"):
+            return None
+        target = self.root / key
+        try:
+            target.resolve().relative_to(self.root.resolve())
+        except ValueError:
+            return None
+        return target
+
     def put(self, key: str, data: bytes) -> str:
         safe = key.lstrip("/").replace("..", "_")
         target = self.root / safe
@@ -37,13 +52,17 @@ class LocalStorage:
         return safe
 
     def get(self, key: str) -> bytes | None:
-        target = self.root / key.lstrip("/")
+        target = self._safe_target(key)
+        if target is None:
+            return None
         if target.is_file():
             return target.read_bytes()
         return None
 
     def list(self, prefix: str = "") -> list[str]:
-        base = self.root / prefix if prefix else self.root
+        base = self._safe_target(prefix)
+        if base is None:
+            return []
         return [str(p.relative_to(self.root)) for p in base.rglob("*") if p.is_file()]
 
     def url(self, key: str) -> str:

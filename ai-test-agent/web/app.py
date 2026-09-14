@@ -25,8 +25,12 @@ app = FastAPI(
     version="0.7.0",
 )
 
+# CORS：默认仅放行本机同源/本地开发，生产跨域前端用 ALLOWED_ORIGINS 环境变量配置具体域名
+# （如 ALLOWED_ORIGINS=https://test.example.com,https://admin.example.com）
+_ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()] \
+    or ["http://localhost:8000", "http://127.0.0.1:8000"]
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+    CORSMiddleware, allow_origins=_ALLOWED_ORIGINS, allow_methods=["*"], allow_headers=["*"],
 )
 # GZip 压缩（≥500B 响应自动压缩；静态 JS/CSS/JSON 传输体积约减 60-70%）
 app.add_middleware(GZipMiddleware, minimum_size=500)

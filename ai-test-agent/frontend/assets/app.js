@@ -266,7 +266,7 @@ const App = {
   async renderRepos(el) {
     try {
       const [repos, projects] = await Promise.all([this.api('/api/repos'), this.api('/api/projects')]);
-      const sel = projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+      const sel = projects.map(p => `<option value="${p.id}">${this.esc(p.name)}</option>`).join('');
       el.innerHTML = `
         <div class="card"><h3>添加代码仓库</h3>
           <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -327,8 +327,8 @@ const App = {
   async renderTaskNew(el) {
     try {
       const [projects, repos] = await Promise.all([this.api('/api/projects'), this.api('/api/repos')]);
-      const psel = projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
-      const rsel = repos.map(r => `<option value="${r.id}">${r.name} (${r.language})</option>`).join('');
+      const psel = projects.map(p => `<option value="${p.id}">${this.esc(p.name)}</option>`).join('');
+      const rsel = repos.map(r => `<option value="${r.id}">${this.esc(r.name)} (${this.esc(r.language)})</option>`).join('');
       el.innerHTML = `
         <div class="steps"><div class="step done">1 · 选择项目/仓库</div><div class="step done">2 · 配置任务</div><div class="step active">3 · 确认提交</div></div>
         <div class="card"><h3>任务向导</h3>
@@ -553,7 +553,7 @@ const App = {
       ]);
       this._caseProjects = projects;
       const projOpts = projects.map(p =>
-        `<option value="${p.id}" ${String(f.proj)===String(p.id)?'selected':''}>${p.name}</option>`).join('');
+        `<option value="${p.id}" ${String(f.proj)===String(p.id)?'selected':''}>${this.esc(p.name)}</option>`).join('');
       const typeOpts = [['functional','功能'],['api','API'],['ui','UI'],['unit','单测']].map(([v,n]) =>
         `<option value="${v}" ${f.type===v?'selected':''}>${n}</option>`).join('');
       const statusOpts = ['draft','ready','enabled','obsolete'].map(s =>

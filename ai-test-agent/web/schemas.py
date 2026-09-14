@@ -167,6 +167,19 @@ class TestCaseIn(BaseModel):
     task_id: int | None = None
 
 
+class TestCaseUpdateIn(BaseModel):
+    """用例编辑请求（全可选，仅更新显式提供的字段，类型由 Pydantic 校验）。"""
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    steps: list[str] | None = None
+    expected: str | None = None
+    automation_ref: str | None = None
+    status: str | None = None
+    priority: str | None = None
+    tags: list[str] | None = None
+    case_type: str | None = None
+
+
 class TestCaseOut(BaseModel):
     id: int
     project_id: int

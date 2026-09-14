@@ -37,11 +37,13 @@ jobs:
           AI_TEST_WEBHOOK_SECRET: ${{ secrets.AI_TEST_WEBHOOK_SECRET }}
 
       # 2) 推送 Webhook：当前 commit 作为 target，父 commit 作为 base
+      #    配置了 secrets.AI_TEST_WEBHOOK_SECRET 时服务端强制校验 X-AI-Test-Token
       - name: Trigger via webhook
         run: |
           BASE=$(git rev-parse HEAD^ || git rev-parse HEAD)
           curl -sS -X POST http://127.0.0.1:8000/api/ci/webhook \
             -H "Content-Type: application/json" \
+            -H "X-AI-Test-Token: ${{ secrets.AI_TEST_WEBHOOK_SECRET }}" \
             -d "{\"event\":\"push\",\"repo\":\"${{ github.event.repository.name }}\",\"branch\":\"${{ github.ref_name }}\",\"payload\":{\"base_commit\":\"$BASE\",\"target_commit\":\"${{ github.sha }}\"}}" \
             -o /tmp/trigger.json
           cat /tmp/trigger.json

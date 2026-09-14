@@ -94,10 +94,12 @@ def split_sections(text: str, frozen_titles: tuple[str, ...] = (),
     if cur:
         sections.append(cur)
 
-    normalized = {t.strip(): t for t in frozen_titles}
+    # 精确匹配（含 # 前缀）与去掉 # 前缀的裸标题均视为命中，避免匹配分支失效
+    _frozen_titles = set(frozen_titles)
+    _frozen_bare = {t.lstrip("# ").strip() for t in frozen_titles}
     for sec in sections:
         title = sec["title"]
-        if title in frozen_titles or title.lstrip("# ").strip() in normalized:
+        if title in _frozen_titles or title.lstrip("# ").strip() in _frozen_bare:
             sec["frozen"] = True
         sec["body"] = "\n".join(sec["body_lines"]).strip("\n")
         sec.pop("body_lines", None)
@@ -661,10 +663,11 @@ def evolve(db, prompts_dir: str | Path, target: str = "verifier.md", llm=None,
         res = apply_edits(cur_text, edits, budget=b, frozen_titles=frozen_titles)
         cand_text = res["text"]
 
-        cand_metrics = evaluate_skill(cand_text, weak_samples, baseline_text=cur_text,
+        # stability 相对原始版本计算（原实现拿 cur 自身当 baseline，恒为 0 无信号）
+        cand_metrics = evaluate_skill(cand_text, weak_samples, baseline_text=original,
                                       frozen_titles=frozen_titles)
         cand_metrics["_text"] = cand_text
-        cur_metrics = evaluate_skill(cur_text, weak_samples, baseline_text=cur_text,
+        cur_metrics = evaluate_skill(cur_text, weak_samples, baseline_text=original,
                                      frozen_titles=frozen_titles)
         cur_metrics["_text"] = cur_text
         g = gate(cand_metrics, cur_metrics, judge=judge)
