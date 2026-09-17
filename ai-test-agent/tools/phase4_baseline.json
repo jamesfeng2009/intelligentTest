@@ -1,0 +1,14 @@
+{
+  "_comment": "四期 A1 用例幻觉率质量门基线。由 verify 脚本确定性生成；阈值=基线-5pct。改阈值需同步评审，禁止贴基线写死。",
+  "baseline": {
+    "cr_consistency": 0.7334,
+    "assertion_trace_rate": 0.7,
+    "api_reference_reality": 0.7
+  },
+  "threshold": {
+    "cr_consistency": 0.68,
+    "assertion_trace_rate": 0.65,
+    "api_reference_reality": 0.65
+  },
+  "sanity_floor": 0.6
+}

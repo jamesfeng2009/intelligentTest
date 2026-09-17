@@ -28,6 +28,11 @@ from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import TestPlan, TestTask
 from harness.artifacts import ArtifactManager
 from harness.state_machine import State
+from .generation_guard import (
+    clamp_confidence,
+    format_feedback,
+    verify_api_case,
+)
 from .registry import register_agent
 
 logger = get_logger("api_tester")
@@ -36,6 +41,9 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8100"
 
 # 动态字段黑名单：这些字段不允许断言（必然误报）
 _DYNAMIC_FIELDS = {"id", "token", "created_at", "updated_at", "timestamp", "ts", "uuid", "trace_id", "request_id"}
+
+# B2：程序校验失败后，把可行动结构化错误回灌 LLM 重生成的最大轮次（1~2 次），仍失败才走程序兜底
+_MAX_REGEN = 2
 
 
 # ---------------- OpenAPI 解析（程序） ----------------
@@ -107,7 +115,9 @@ class APITester:
         log_event(logger, "endpoints_parsed", {"count": len(endpoints), "paths": [e["path"] for e in endpoints][:8]})
 
         # 2) 用例生成（B12：知识库三类知识注入 + LLM + 程序校验）
-        cases = self._generate_cases(endpoints, plan, task.requirement, rag_context=rag_context)
+        # C1：把 base_url 透传，生成后立即做只读 dry-run（离线时如实降级）
+        cases = self._generate_cases(endpoints, plan, task.requirement, rag_context=rag_context,
+                                     base_url=base_url)
         log_event(logger, "cases_generated", {"count": len(cases)})
 
         # 3) 产物：生成 pytest 代码
@@ -124,9 +134,9 @@ class APITester:
 
     # ---------------- 用例生成 ----------------
     def _generate_cases(self, endpoints: list[dict], plan: TestPlan, requirement: str,
-                        rag_context: str = "") -> list[dict]:
+                        rag_context: str = "", base_url: str | None = None) -> list[dict]:
         system = (Path(__file__).parent.parent / "prompts" / "api_tester.md").read_text(encoding="utf-8")
-        user = (
+        user_base = (
             f"api_case 任务：为以下接口生成测试用例\n"
             f"测试需求：{requirement}\n"
             f"测试计划：{json.dumps(plan.to_dict(), ensure_ascii=False)}\n"
@@ -134,34 +144,87 @@ class APITester:
         )
         # B12：知识库三类知识（操作手册/基线用例/上线检查清单）注入，附来源引用
         if rag_context:
-            user += f"\n【知识库参考上下文（严格参考，来源可追溯）】\n{rag_context}"
-        try:
-            raw = self.llm.chat_json(system, user)
-            cases = raw if isinstance(raw, list) else raw.get("cases", [])
-        except Exception as e:  # noqa: BLE001
-            logger.warning("LLM 用例生成失败，使用程序兜底: %s", e)
-            cases = []
+            user_base += f"\n【知识库参考上下文（严格参考，来源可追溯）】\n{rag_context}"
+        # B3：要求模型对每条预期/断言输出 confidence 与 source_ref
+        user_base += ("\n【字段级置信标注】每条用例请额外输出 confidence(0~1 浮点数，对该预期的把握) "
+                      "与 source_ref(知识来源片段引用；无出处则留空字符串)。")
 
-        # 程序校验：method/path 合法、category 合法；非法丢弃
         valid_methods = {"GET", "POST", "PUT", "DELETE", "PATCH"}
         valid_categories = {"normal", "negative", "boundary"}
         endpoint_map = {(e["method"], e["path"]): e for e in endpoints}
-        cleaned: list[dict] = []
-        for c in cases:
-            m, p = str(c.get("method", "")).upper(), c.get("path", "")
-            if m not in valid_methods or (m, p) not in endpoint_map:
-                continue
-            c["method"], c["path"] = m, p
-            c["category"] = c.get("category", "normal") if c.get("category") in valid_categories else "normal"
-            # 断言字段过滤：去掉动态字段
-            c["expect_fields"] = [f for f in c.get("expect_fields", []) if f not in _DYNAMIC_FIELDS]
-            cleaned.append(c)
 
-        # 兜底：LLM 没生成任何合法用例时，为前 3 个端点生成程序用例
+        # 首轮生成
+        raw_cases, errors = self._ask_llm(system, user_base)
+        cleaned, errors = self._clean_api_cases(raw_cases, endpoint_map, valid_methods, valid_categories)
+
+        # B2：程序校验失败不直接丢弃兜底，而是把「错误码+信息」回灌 LLM 重生成（限 1~2 次）
+        regen = 0
+        while errors and regen < _MAX_REGEN:
+            regen += 1
+            feedback = format_feedback(errors, regen)
+            logger.info("B2 回灌重生成第 %s 轮：%s", regen, "；".join(errors[:3]))
+            try:
+                raw = self.llm.chat_json(system, user_base + "\n" + feedback)
+                raw_cases = raw if isinstance(raw, list) else raw.get("cases", [])
+            except Exception as e:  # noqa: BLE001 重生成失败 → 停止回灌，走兜底
+                logger.warning("B2 第 %s 轮回灌失败，停止：%s", regen, e)
+                break
+            cleaned, errors = self._clean_api_cases(raw_cases, endpoint_map, valid_methods, valid_categories)
+
+        # 兜底：LLM 没生成任何合法用例时，为前 3 个端点生成程序用例（既有行为保留）
         if not cleaned:
             for ep in endpoints[:3]:
                 cleaned.extend(self._rule_cases(ep))
+
+        # C1：生成即验证——静态 Schema 校验 + 只读 dry-run，结论挂在用例上
+        for c in cleaned:
+            # B3：rule 兜底用例为程序生成，视为高可信（无出处）
+            c.setdefault("confidence", 1.0)
+            c.setdefault("source_ref", "")
+            c["verification"] = verify_api_case(c, endpoint_map, base_url)
         return cleaned
+
+    def _ask_llm(self, system: str, user: str) -> tuple[list[dict], list[str]]:
+        """首轮 LLM 生成；异常时按既有行为返回空用例（不产错误，避免无意义回灌）。"""
+        try:
+            raw = self.llm.chat_json(system, user)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("LLM 用例生成失败，使用程序兜底: %s", e)
+            return [], []
+        cases = raw if isinstance(raw, list) else raw.get("cases", [])
+        return cases, []
+
+    def _clean_api_cases(self, cases: list, endpoint_map: dict,
+                         valid_methods: set, valid_categories: set) -> tuple[list[dict], list[str]]:
+        """程序校验（最小侵入）：method/path/category 合法、必备字段非空、动态字段过滤。
+
+        返回 (保留用例, 可行动结构化错误)。错误面向 AI 回灌，形如「接口不存在: POST /v2/cart/add」。
+        """
+        cleaned: list[dict] = []
+        errors: list[str] = []
+        for c in cases:
+            if not isinstance(c, dict):
+                continue
+            m, p = str(c.get("method", "")).upper(), c.get("path", "")
+            # 面向 AI 的可行动错误：非法方法 / 接口不存在
+            if m not in valid_methods:
+                errors.append(f"非法方法: {c.get('method', '')}（仅允许 {sorted(valid_methods)}）")
+                continue
+            if (m, p) not in endpoint_map:
+                errors.append(f"接口不存在: {m} {p}（不在 OpenAPI paths 中）")
+                continue
+            if c.get("expect_status") in (None, ""):
+                errors.append(f"缺少必填字段: expect_status（用例 {c.get('name', '?')}）")
+                continue
+            c["method"], c["path"] = m, p
+            c["category"] = c.get("category", "normal") if c.get("category") in valid_categories else "normal"
+            # 断言字段过滤：去掉动态字段（既有黑名单保留）
+            c["expect_fields"] = [f for f in c.get("expect_fields", []) if f not in _DYNAMIC_FIELDS]
+            # B3：字段级置信标注收敛到 [0,1]，无出处留空
+            c["confidence"] = clamp_confidence(c.get("confidence"))
+            c["source_ref"] = str(c.get("source_ref", "") or "")
+            cleaned.append(c)
+        return cleaned, errors
 
     def _rule_cases(self, ep: dict) -> list[dict]:
         """程序兜底用例（正常/异常/边界）。"""

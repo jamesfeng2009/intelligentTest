@@ -175,3 +175,22 @@ tr:hover td { background:#f8fafc; }
   /* kv 键宽收窄 */
   .kv .k { width:96px; }
 }
+
+/* === Hermes 对话引擎（四期 A2） === */
+.chat-layout{display:flex;gap:14px;height:calc(100vh - 160px);}
+.chat-side{width:230px;display:flex;flex-direction:column;border-right:1px solid #eee;padding-right:10px;overflow:auto;}
+.chat-sessions{flex:1;overflow:auto;}
+.chat-session-item{padding:7px 10px;border-radius:6px;cursor:pointer;font-size:13px;color:#444;}
+.chat-session-item:hover{background:#f2f5ff;}
+.chat-session-item.active{background:#e6edff;color:#2456e0;font-weight:600;}
+.chat-main{flex:1;display:flex;flex-direction:column;}
+.chat-log{flex:1;overflow:auto;border:1px solid #eee;border-radius:10px;padding:14px;background:#fafbfc;}
+.bubble{max-width:78%;padding:9px 13px;border-radius:12px;margin:6px 0;font-size:14px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}
+.bubble.me{background:#2456e0;color:#fff;margin-left:auto;}
+.bubble.them{background:#fff;border:1px solid #eee;}
+.tool-card{background:#fff;border:1px solid #e3e8f5;border-left:3px solid #2456e0;border-radius:8px;margin:8px 0;padding:8px 11px;font-size:12.5px;}
+.tool-card.confirm{border-left-color:#e0a020;}
+.tool-head{font-weight:600;color:#333;}
+.tool-args{color:#888;font-weight:400;margin-left:8px;}
+.tool-body{margin-top:5px;color:#555;}
+.tool-body pre{margin:5px 0;white-space:pre-wrap;word-break:break-word;background:#f6f8fa;padding:6px;border-radius:5px;font-size:11.5px;}

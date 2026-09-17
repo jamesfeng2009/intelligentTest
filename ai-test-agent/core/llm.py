@@ -48,6 +48,20 @@ class BaseLLM:
             return out
         raise LLMError(f"期望 JSON 输出，实际得到文本: {str(out)[:200]}")
 
+    # ---- Hermes function-calling（四期 A2，追加，不动现有 chat） ----
+    def chat_with_tools(self, messages: list[dict], tools: list[dict], **kwargs: Any) -> dict:
+        """OpenAI 兼容 /chat/completions 的 tools/tool_calling 主循环协议。
+
+        messages: [{"role":"system|user|assistant|tool", "content":...,
+                    "tool_calls":[...]}, ...]
+        tools:    OpenAI tool schema 列表
+        返回归一化结构:
+            {"content": str|None,
+             "tool_calls": [{"id": str, "name": str, "arguments": dict}]}
+        无工具调用时 tool_calls 为空列表。
+        """
+        raise NotImplementedError
+
 
 class OpenAICompatibleLLM(BaseLLM):
     name = "openai_compatible"
@@ -92,6 +106,41 @@ class OpenAICompatibleLLM(BaseLLM):
                     time.sleep(1.5 * (attempt + 1))
         raise LLMError(f"LLM 调用最终失败: {last_err}")
 
+    def chat_with_tools(self, messages: list[dict], tools: list[dict], **kwargs: Any) -> dict:
+        url = f"{self.base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": kwargs.get("tool_choice", "auto"),
+            "temperature": kwargs.get("temperature", self.temperature),
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                msg = data["choices"][0]["message"]
+                tool_calls = []
+                for tc in (msg.get("tool_calls") or []):
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    except json.JSONDecodeError:
+                        parsed = {"_raw": raw_args}
+                    tool_calls.append({"id": tc.get("id") or f"call_{len(tool_calls)}",
+                                       "name": fn.get("name", ""), "arguments": parsed})
+                return {"content": msg.get("content"), "tool_calls": tool_calls}
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                logger.warning("LLM tools 调用失败(第%s次): %s", attempt + 1, e)
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+        raise LLMError(f"LLM tools 调用最终失败: {last_err}")
+
     @staticmethod
     def _parse_json(content: str) -> dict:
         text = content.strip()
@@ -130,6 +179,97 @@ class MockLLM(BaseLLM):
                 return result
             return {"text": str(result)}
         return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+
+    # ---- Hermes function-calling 确定性兜底 ----
+    # 无 Key 时按"原始用户意图"推导工具计划，再根据历史里已出现的工具结果推进，
+    # 使工具主循环在 mock 下也能确定性跑通多轮（查项目→拉用例→检索PRD→评审→记忆）。
+    def chat_with_tools(self, messages: list[dict], tools: list[dict], **kwargs: Any) -> dict:
+        self._call_count += 1
+
+        def _text(m: dict) -> str:
+            c = m.get("content")
+            return c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+
+        user_text = ""
+        called: list[str] = []
+        tool_rounds = 0
+        for m in messages:
+            role = m.get("role")
+            if role == "user":
+                user_text = _text(m)
+            elif role == "assistant":
+                for tc in (m.get("tool_calls") or []):
+                    called.append((tc.get("function") or {}).get("name") or tc.get("name", ""))
+            elif role == "tool":
+                tool_rounds += 1
+
+        plan = self._tool_plan(user_text, called, tool_rounds, kwargs)
+        if plan:
+            tcs = []
+            for i, name in enumerate(plan):
+                tcs.append({"id": f"mock_call_{tool_rounds}_{i}", "name": name,
+                            "arguments": self._mock_tool_args(name, user_text)})
+            return {"content": None, "tool_calls": tcs}
+        return {"content": self._mock_final(user_text), "tool_calls": []}
+
+    @staticmethod
+    def _tool_plan(user_text: str, called: list[str], tool_rounds: int, kwargs: dict) -> list[str]:
+        """根据用户意图与已执行工具，给出本轮要并行发起的工具（无依赖即同批）。"""
+        want_project = any(k in user_text for k in ("项目", "project", "概览"))
+        want_cases = any(k in user_text for k in ("用例", "拉用例", "test case", "case"))
+        want_knowledge = any(k in user_text for k in ("PRD", "需求", "知识库", "检索", "knowledge", "评审"))
+        want_run = any(k in user_text for k in ("跑套件", "执行", "run_suite", "跑一下", "回归"))
+        want_defect = any(k in user_text for k in ("建缺陷", "提单", "create_defect", "bug"))
+        want_review = any(k in user_text for k in ("评审", "打分", "review"))
+        want_memory = any(k in user_text for k in ("记住", "沉淀", "memory_store"))
+
+        plan: list[str] = []
+        if want_project and "query_project_info" not in called:
+            plan.append("query_project_info")
+        # 无依赖的只读检索同轮并行
+        batch: list[str] = []
+        if want_cases and "query_test_cases" not in called:
+            batch.append("query_test_cases")
+        if want_knowledge and "search_knowledge" not in called:
+            batch.append("search_knowledge")
+        # 首批只发无依赖并行批，避免一次发太多导致上下文爆炸
+        if tool_rounds == 0 and not plan:
+            return batch
+        if tool_rounds == 0 and plan and batch:
+            return plan  # 先发项目信息，下一批再并行检索
+        if batch and "query_project_info" in called:
+            return batch
+        # 评审依赖 PRD 与用例已取回
+        if want_review and "review_testcase" not in called and "search_knowledge" in called:
+            return ["review_testcase"]
+        if want_run and "run_suite" not in called:
+            return ["run_suite"]
+        if want_defect and "create_defect" not in called:
+            return ["create_defect"]
+        if want_memory and "memory_store" not in called:
+            return ["memory_store"]
+        return []
+
+    @staticmethod
+    def _mock_tool_args(name: str, user_text: str) -> dict:
+        if name == "query_test_cases":
+            return {"case_type": "api", "limit": 5}
+        if name == "search_knowledge":
+            return {"query": user_text[:60], "doc_types": ["prd"], "top_k": 3}
+        if name == "review_testcase":
+            return {"cases_ref": "latest", "align_prd": True}
+        if name == "run_suite":
+            return {"target_type": "api_case", "target_id": 1}
+        if name == "create_defect":
+            return {"title": "（mock）评审发现的疑似缺陷", "severity": "P2"}
+        if name == "memory_store":
+            return {"topic": "评审结论", "content": user_text[:80], "priority": 5}
+        return {}
+
+    @staticmethod
+    def _mock_final(user_text: str) -> str:
+        return ("（Hermes mock）已完成本轮工具协作。基于项目信息、用例与 PRD 检索结果，"
+                "我已给出评审结论并沉淀记忆；如需我执行套件或提单，请明确确认。")
 
     # ---- 路由 ----
     def _route(self, text: str):

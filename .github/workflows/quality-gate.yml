@@ -1,0 +1,35 @@
+name: phase4 hallucination quality-gate
+# 四期 A1「用例幻觉率」独立质量门。
+# 关键约束：
+#  - 这是**独立 workflow 文件**，不 uses / 不 needs build-deploy，不阻塞既有 ci.yml 部署流水线；
+#  - 只跑纯函数基线脚本（无 DB / 网络 / LLM），低于 tools/phase4_baseline.json 中 threshold 即 exit 1。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ai-test-agent/eval/**"
+      - "ai-test-agent/tools/verify_phase4_hallucination.py"
+      - "ai-test-agent/tools/phase4_baseline.json"
+      - ".github/workflows/quality-gate.yml"
+  workflow_dispatch:
+
+# 本 workflow 只负责质量门结论，不写库 / 不部署，最小权限即可
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      # 脚本自含门禁：计算三指标并对照 tools/phase4_baseline.json 的 threshold，未过即非 0 退出
+      - name: Run hallucination metrics baseline gate
+        working-directory: ai-test-agent
+        run: python3 tools/verify_phase4_hallucination.py

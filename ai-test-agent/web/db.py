@@ -149,6 +149,60 @@ def _migrate(engine) -> None:
                     conn.execute(sa.text("ALTER TABLE agent_configs ADD COLUMN runner_kind VARCHAR(32) DEFAULT 'builtin'"))
                 if "rule_config" not in acols:
                     conn.execute(sa.text("ALTER TABLE agent_configs ADD COLUMN rule_config JSON DEFAULT '{}'"))
+        # 四期「智能层」7 张全新表：create_all 会自动建表；此处按同一幂等模式兜底，
+        # 若旧库因任何原因已存在同名表但缺列，则补齐（SQLite/PG 双兼容，无 PG 专有语法）。
+        phase4_tables = {
+            "chat_sessions": [
+                ("user_id", "VARCHAR(64)"), ("project_id", "INTEGER"), ("title", "VARCHAR(200)"),
+                ("messages", "JSON"), ("created_at", "DATETIME"), ("updated_at", "DATETIME"),
+            ],
+            "chat_memories": [
+                ("user_id", "VARCHAR(64)"), ("project_id", "INTEGER"), ("topic", "VARCHAR(128)"),
+                ("content", "TEXT"), ("priority", "INTEGER DEFAULT 0"), ("source", "VARCHAR(64) DEFAULT 'user'"),
+                ("access_at", "DATETIME"), ("created_at", "DATETIME"),
+            ],
+            "mcp_servers": [
+                ("name", "VARCHAR(128)"), ("transport", "VARCHAR(16) DEFAULT 'stdio'"),
+                ("endpoint", "VARCHAR(512) DEFAULT ''"), ("config", "JSON"),
+                ("enabled", "BOOLEAN DEFAULT 1"), ("last_status", "VARCHAR(32) DEFAULT ''"),
+                ("last_checked_at", "DATETIME"), ("created_at", "DATETIME"),
+            ],
+            "pending_actions": [
+                ("user_id", "VARCHAR(64)"), ("project_id", "INTEGER"), ("tool_name", "VARCHAR(64)"),
+                ("args", "JSON"), ("status", "VARCHAR(16) DEFAULT 'draft'"),
+                ("result_ref", "VARCHAR(256) DEFAULT ''"), ("created_at", "DATETIME"), ("decided_at", "DATETIME"),
+            ],
+            "business_entities": [
+                ("project_id", "INTEGER"), ("name", "VARCHAR(128)"), ("etype", "VARCHAR(32)"),
+                ("relations", "JSON"), ("confidence", "FLOAT DEFAULT 0"),
+                ("status", "VARCHAR(16) DEFAULT 'draft'"), ("source_doc_id", "INTEGER DEFAULT 0"),
+                ("source_chunk_id", "INTEGER DEFAULT 0"), ("created_at", "DATETIME"), ("updated_at", "DATETIME"),
+            ],
+            "assertion_lineage": [
+                ("project_id", "INTEGER"), ("case_id", "INTEGER"), ("case_type", "VARCHAR(16) DEFAULT 'api'"),
+                ("assertion_ref", "VARCHAR(256)"), ("entity_id", "INTEGER DEFAULT 0"),
+                ("chunk_id", "INTEGER DEFAULT 0"), ("confidence", "FLOAT DEFAULT 0"),
+                ("source_ref", "VARCHAR(256) DEFAULT ''"), ("status", "VARCHAR(16) DEFAULT 'active'"),
+                ("created_at", "DATETIME"),
+            ],
+            "case_revisions": [
+                ("case_id", "INTEGER"), ("case_type", "VARCHAR(16) DEFAULT 'api'"), ("kind", "VARCHAR(32)"),
+                ("before", "JSON"), ("after", "JSON"), ("reason", "TEXT"),
+                ("proposed_by", "VARCHAR(16) DEFAULT 'llm'"), ("status", "VARCHAR(16) DEFAULT 'draft'"),
+                ("created_at", "DATETIME"),
+            ],
+        }
+        for table, columns in phase4_tables.items():
+            if not insp.has_table(table):
+                continue  # 新库由 create_all 完整建表
+            existing = {c["name"] for c in insp.get_columns(table)}
+            with engine.begin() as conn:
+                for col, coltype in columns:
+                    if col not in existing:
+                        try:
+                            conn.execute(sa.text(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}"))
+                        except Exception:  # noqa: BLE001 单列失败不阻断其余
+                            pass
     except Exception:  # noqa: BLE001 迁移失败不阻断启动（新库 create_all 已含新列）
         pass
 

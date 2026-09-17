@@ -21,9 +21,13 @@ from core.logging_setup import get_logger, log_event, set_agent_context
 from core.models import FUNCTIONAL_CATEGORIES, FunctionalCase, TestPlan, TestTask
 from harness.artifacts import ArtifactManager
 from harness.state_machine import State
+from .generation_guard import clamp_confidence, format_feedback
 from .registry import register_agent
 
 logger = get_logger("functional_tester")
+
+# B2：程序校验失败后，把可行动结构化错误回灌 LLM 重生成的最大轮次（1~2 次）
+_MAX_REGEN = 2
 
 
 @register_agent(
@@ -70,7 +74,7 @@ class FunctionalTester:
     def _generate_cases(self, endpoints: list[dict], plan: TestPlan, requirement: str,
                         rag_context: str = "") -> list[FunctionalCase]:
         system = (Path(__file__).parent.parent / "prompts" / "functional_tester.md").read_text(encoding="utf-8")
-        user = (
+        user_base = (
             f"functional_case 任务：为以下需求与接口生成功能测试用例\n"
             f"测试需求：{requirement}\n"
             f"测试计划：{json.dumps(plan.to_dict(), ensure_ascii=False)}\n"
@@ -78,46 +82,82 @@ class FunctionalTester:
         )
         # B12：知识库三类知识（操作手册/基线用例/上线检查清单）注入，附来源引用
         if rag_context:
-            user += f"\n【知识库参考上下文（严格参考，来源可追溯）】\n{rag_context}"
+            user_base += f"\n【知识库参考上下文（严格参考，来源可追溯）】\n{rag_context}"
+        # B3：要求模型对每条预期输出 confidence 与 source_ref
+        user_base += ("\n【字段级置信标注】每条用例请额外输出 confidence(0~1 浮点数，对该预期的把握) "
+                      "与 source_ref(知识来源片段引用；无出处则留空字符串)。")
+
+        # 首轮生成
         try:
-            raw = self.llm.chat_json(system, user)
+            raw = self.llm.chat_json(system, user_base)
             raw_cases = raw.get("cases", []) if isinstance(raw, dict) else raw
         except Exception as e:  # noqa: BLE001
             logger.warning("功能用例 LLM 生成失败，使用程序兜底: %s", e)
             raw_cases = []
 
-        cleaned = self._clean_cases(raw_cases, endpoints)
+        cleaned, errors = self._clean_cases(raw_cases, endpoints)
 
-        # 兜底：LLM 没有任何合法用例时，按接口语义生成
+        # B2：程序校验失败不直接丢弃兜底，把「错误码+信息」回灌 LLM 重生成（限 1~2 次）
+        regen = 0
+        while errors and regen < _MAX_REGEN:
+            regen += 1
+            feedback = format_feedback(errors, regen)
+            logger.info("B2 回灌重生成第 %s 轮：%s", regen, "；".join(errors[:3]))
+            try:
+                raw = self.llm.chat_json(system, user_base + "\n" + feedback)
+                raw_cases = raw.get("cases", []) if isinstance(raw, dict) else raw
+            except Exception as e:  # noqa: BLE001
+                logger.warning("B2 第 %s 轮回灌失败，停止：%s", regen, e)
+                break
+            cleaned, errors = self._clean_cases(raw_cases, endpoints)
+
+        # 兜底：LLM 没有任何合法用例时，按接口语义生成（既有行为保留）
         if not cleaned:
             cleaned = self._rule_cases(endpoints, requirement)
         return cleaned
 
     @staticmethod
-    def _clean_cases(raw_cases: list[Any], endpoints: list[dict]) -> list[FunctionalCase]:
-        """程序校验：category 合法、接口引用必须存在于文档、必备字段非空；非法丢弃。"""
+    def _clean_cases(raw_cases: list[Any], endpoints: list[dict]) -> tuple[list[FunctionalCase], list[str]]:
+        """程序校验：category 合法、接口引用必须存在于文档、必备字段非空。
+
+        返回 (保留用例, 可行动结构化错误)。非法用例对应的错误面向 AI 回灌，
+        形如「接口不存在: POST /v2/cart/add」「缺少必填字段: expected」。
+        """
         endpoint_map = {(e["method"].upper(), e["path"]): True for e in endpoints}
         valid = set(FUNCTIONAL_CATEGORIES)
         out: list[FunctionalCase] = []
+        errors: list[str] = []
         for i, c in enumerate(raw_cases):
             if not isinstance(c, dict):
                 continue
             category = str(c.get("category", "normal"))
             if category not in valid:
+                errors.append(f"category 非法: {category}（仅允许 {sorted(valid)}）")
                 continue
-            # 接口引用过滤：只保留文档中真实存在的端点；无合法引用则丢弃该用例
+            # 接口引用过滤：只保留文档中真实存在的端点；引用的不存在端点单独报错
             eps = []
             for ep in c.get("involved_endpoints", []) or []:
                 m = str(ep.get("method", "")).upper() if isinstance(ep, dict) else ""
                 p = ep.get("path", "") if isinstance(ep, dict) else ""
                 if (m, p) in endpoint_map:
                     eps.append({"method": m, "path": p})
+                else:
+                    errors.append(f"接口不存在: {m} {p}（不在接口文档中）")
             if not eps:
+                errors.append(f"用例未引用任何存在的接口: {str(c.get('title', ''))[:40]}")
                 continue
             title = str(c.get("title", "")).strip()
             expected = str(c.get("expected", "")).strip()
-            if not title or not expected:
+            if not title:
+                errors.append("缺少必填字段: title")
                 continue
+            if not expected:
+                errors.append(f"缺少必填字段: expected_result（用例 {title}）")
+                continue
+            trace = dict(c.get("traceability", {}) or {})
+            # B3：字段级置信标注，挂到 traceability 透传（不改 dataclass 结构）
+            trace["confidence"] = clamp_confidence(c.get("confidence"))
+            trace["source_ref"] = str(c.get("source_ref", "") or "")
             case = FunctionalCase(
                 id=str(c.get("id") or f"FC-{i + 1:03d}"),
                 feature=str(c.get("feature", "未分类")).strip() or "未分类",
@@ -127,10 +167,10 @@ class FunctionalTester:
                 test_data=dict(c.get("test_data", {}) or {}),
                 expected=expected,
                 involved_endpoints=eps,
-                traceability=dict(c.get("traceability", {}) or {}),
+                traceability=trace,
             )
             out.append(case)
-        return out
+        return out, errors
 
     @staticmethod
     def _rule_cases(endpoints: list[dict], requirement: str) -> list[FunctionalCase]:

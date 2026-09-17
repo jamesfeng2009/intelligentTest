@@ -35,6 +35,10 @@ const EXTRA_PAGES = {
   'schedules':    { title: '定时任务' },
   'notify':       { title: '通知中心' },
   'explorer':     { title: '探索调试台' },
+  'chat':         { title: 'Hermes 对话引擎' },
+  'entities':     { title: '业务实体血缘' },
+  'review':       { title: '置信人工审核' },
+  'heal':         { title: '自愈修订复核' },
 };
 
 const App = {
