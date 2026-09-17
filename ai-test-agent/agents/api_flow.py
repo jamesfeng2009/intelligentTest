@@ -9,14 +9,19 @@
 - 9 断言目标 × 12 比较器（失败专属错误模板）
 - IF / LOOP / WAIT 流程控制
 - run_case：执行 steps，返回结构化证据
-- 多格式导入解析器：Postman Collection v2.1 / cURL / HAR
+- 多格式导入解析器：Postman Collection v2.1 / cURL / HAR / Fiddler SAZ（zip，防 zip-slip）
+- 多格式导出构建器：OpenAPI 3.0 JSON/YAML / Swagger 2.0 / Postman v2.1
+- WebSocket 协议执行器：ws(s):// 连接 → 消息序列收发 → 逐帧断言/超时
 """
 from __future__ import annotations
 
 import ast
+import base64
+import io
 import json
 import re
 import time
+import zipfile
 from typing import Any, Callable
 
 # ----------------------------- safe_eval 白名单 -----------------------------
@@ -224,7 +229,13 @@ _VAR_RE = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
 
 
 def render_value(obj: Any, context: dict) -> Any:
-    """递归渲染字符串中的 {{var}}。dict / list 递归，str 替换，其余原样。"""
+    """递归渲染字符串中的 {{var}} 与 ${func()} 数据工厂引用。
+
+    - {{var}}：变量池替换；
+    - ${var}：变量池优先，未命中保留原样；
+    - ${func(args)}：调用 web.data_factory 注册函数；解析失败抛 DataFactoryError（不静默吞）。
+    dict / list 递归，str 替换，其余原样。
+    """
     if isinstance(obj, str):
         def _sub(m: re.Match) -> str:
             name = m.group(1)
@@ -232,7 +243,13 @@ def render_value(obj: Any, context: dict) -> Any:
                 v = context[name]
                 return json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
             return m.group(0)  # 找不到则保留原样
-        return _VAR_RE.sub(_sub, obj)
+        rendered = _VAR_RE.sub(_sub, obj)
+        # ${func()} 数据工厂引用：延迟 import 避免 web.data_factory <-> agents.api_flow 循环依赖
+        try:
+            from web.data_factory import resolve_refs
+        except Exception:  # noqa: BLE001  独立运行 agents 包时无 web 层则跳过
+            return rendered
+        return resolve_refs(rendered, context)
     if isinstance(obj, dict):
         return {k: render_value(v, context) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -537,8 +554,9 @@ def default_sender(req: dict, timeout: int = 15) -> dict:
 # ----------------------------- 流程控制执行 -----------------------------
 
 def _exec_request_node(node: dict, state: dict, endpoints_by_id: dict,
-                       sender: Callable, sleep_func: Callable) -> dict:
-    """执行一个 request 节点。"""
+                       sender: Callable, sleep_func: Callable,
+                       ws_sender: Callable | None = None) -> dict:
+    """执行一个 request 节点。HTTP/HTTPS 走 sender；protocol=ws 走 ws_sender。"""
     name = node.get("name") or "request"
     t0 = time.time()
     ctx = state["variables"]
@@ -548,10 +566,14 @@ def _exec_request_node(node: dict, state: dict, endpoints_by_id: dict,
         ep = endpoints_by_id[int(ep_id)]
     # 节点内联请求定义优先
     inline = {k: v for k, v in node.items() if k in
-              ("method", "path", "base_url", "headers", "params", "body", "pre_script", "post_script",
-               "assertions", "extractors")}
+              ("method", "path", "base_url", "headers", "params", "body", "messages",
+               "pre_script", "post_script", "assertions", "extractors", "protocol")}
     ep_def = dict(ep or {})
     ep_def.update(inline)
+
+    # ---- WebSocket 分支 ----
+    if (ep_def.get("protocol") or "http").lower() == "ws":
+        return _exec_ws_node(node, state, ep_def, ws_sender or default_ws_sender)
 
     logs: list[str] = []
     # 前置脚本
@@ -603,13 +625,14 @@ def _exec_request_node(node: dict, state: dict, endpoints_by_id: dict,
 
 
 def _exec_nodes(nodes: list, state: dict, endpoints_by_id: dict,
-                sender: Callable, sleep_func: Callable) -> list[dict]:
+                sender: Callable, sleep_func: Callable,
+                ws_sender: Callable | None = None) -> list[dict]:
     """递归执行节点数组，遇到失败默认中断（IF 的 then/else 同理）。"""
     records: list[dict] = []
     for node in nodes or []:
         ntype = node.get("type") or "request"
         if ntype == "request":
-            rec = _exec_request_node(node, state, endpoints_by_id, sender, sleep_func)
+            rec = _exec_request_node(node, state, endpoints_by_id, sender, sleep_func, ws_sender)
             records.append(rec)
             if rec["status"] == "failed":
                 state["failed"] += 1
@@ -629,12 +652,12 @@ def _exec_nodes(nodes: list, state: dict, endpoints_by_id: dict,
             branch = node.get("then") if ok else node.get("else")
             rec = {"name": node.get("name") or "if", "type": "if", "status": "passed",
                    "condition": cond, "took_branch": "then" if ok else "else",
-                   "duration_ms": 0, "children": _exec_nodes(branch or [], state, endpoints_by_id, sender, sleep_func)}
+                   "duration_ms": 0, "children": _exec_nodes(branch or [], state, endpoints_by_id, sender, sleep_func, ws_sender)}
             records.append(rec)
             if state["aborted"]:
                 break
         elif ntype == "loop":
-            rec = _exec_loop(node, state, endpoints_by_id, sender, sleep_func)
+            rec = _exec_loop(node, state, endpoints_by_id, sender, sleep_func, ws_sender)
             records.append(rec)
             if state["aborted"]:
                 break
@@ -657,7 +680,8 @@ def _exec_nodes(nodes: list, state: dict, endpoints_by_id: dict,
 
 
 def _exec_loop(node: dict, state: dict, endpoints_by_id: dict,
-               sender: Callable, sleep_func: Callable) -> dict:
+               sender: Callable, sleep_func: Callable,
+               ws_sender: Callable | None = None) -> dict:
     """LOOP：支持 count 次数 或 items 数组迭代（item_var 为每项变量名）。"""
     name = node.get("name") or "loop"
     ctx = state["variables"]
@@ -677,7 +701,7 @@ def _exec_loop(node: dict, state: dict, endpoints_by_id: dict,
             if state["aborted"]:
                 break
             ctx[item_var] = it
-            children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func))
+            children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func, ws_sender))
             iterations += 1
     else:
         count_expr = node.get("count") or node.get("times") or 0
@@ -690,7 +714,7 @@ def _exec_loop(node: dict, state: dict, endpoints_by_id: dict,
             if state["aborted"]:
                 break
             ctx[item_var] = i
-            children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func))
+            children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func, ws_sender))
             iterations += 1
     return {"name": name, "type": "loop", "status": "failed" if state["aborted"] else "passed",
             "iterations": iterations, "children": children, "duration_ms": 0}
@@ -698,7 +722,8 @@ def _exec_loop(node: dict, state: dict, endpoints_by_id: dict,
 
 def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None = None,
              variable_pool: dict | None = None, sender: Callable | None = None,
-             sleep_func: Callable | None = None) -> dict:
+             sleep_func: Callable | None = None,
+             ws_sender: Callable | None = None) -> dict:
     """执行一个 API 用例，返回结构化证据。
 
     case: {steps, variables, pre_script, post_script, endpoint_id}
@@ -706,9 +731,11 @@ def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None =
     env: {base_url, headers, variables}
     variable_pool: {key: value} 全局/环境变量
     sender: 可注入的 HTTP 发送器（测试用 mock）
+    ws_sender: 可注入的 WebSocket 发送器（测试用 mock）
     """
     sender = sender or default_sender
     sleep_func = sleep_func or time.sleep
+    ws_sender = ws_sender or default_ws_sender
     endpoints_by_id = endpoints_by_id or {}
     env = env or {}
 
@@ -729,7 +756,7 @@ def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None =
         steps = [{"type": "request", "name": case.get("name") or "request",
                   "endpoint_id": case["endpoint_id"]}]
 
-    step_records = _exec_nodes(steps, state, endpoints_by_id, sender, sleep_func)
+    step_records = _exec_nodes(steps, state, endpoints_by_id, sender, sleep_func, ws_sender)
     logs_all = _flatten_logs(step_records)
 
     # 用例级后置脚本
@@ -937,7 +964,7 @@ def parse_har(text: str) -> list[dict]:
 
 
 def parse_import(kind: str, text: str) -> list[dict]:
-    """统一入口：kind ∈ postman / curl / har。"""
+    """统一入口：kind ∈ postman / curl / har / saz。"""
     kind = (kind or "").lower()
     if kind == "postman":
         return parse_postman(text)
@@ -945,4 +972,423 @@ def parse_import(kind: str, text: str) -> list[dict]:
         return [parse_curl(text)]
     if kind == "har":
         return parse_har(text)
-    raise ValueError(f"未知导入类型: {kind}（支持 postman/curl/har）")
+    if kind in ("saz", "fiddler"):
+        return parse_saz(text)
+    raise ValueError(f"未知导入类型: {kind}（支持 postman/curl/har/saz）")
+
+
+# ----------------------------- WebSocket 执行器 -----------------------------
+
+_WS_REQ_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"}
+
+
+def default_ws_sender(endpoint: dict, ctx: dict, env: dict | None = None,
+                      connect_timeout: int = 15) -> dict:
+    """真实 WebSocket 收发（websockets 同步客户端）。
+
+    endpoint: {base_url(ws(s)://host), path, headers, messages:[{send, expect_timeout,
+              timeout_ms, assertions:[{target,comparator,expected,path}]}]}
+    返回与 HTTP 响应兼容的结构 + messages 逐帧记录。
+    """
+    env = env or {}
+    base = render_value(endpoint.get("base_url") or env.get("base_url") or "", ctx)
+    path = render_value(endpoint.get("path") or "", ctx)
+    if base and path:
+        url = base.rstrip("/") + "/" + path.lstrip("/")
+    else:
+        url = (path or base or "").strip()
+    # scheme 校验：仅允许 ws/wss（SSRF 基础防护，测试期放行地址）
+    if not re.match(r"^wss?://", url, re.IGNORECASE):
+        raise ValueError(f"WebSocket URL scheme 必须为 ws:// 或 wss://（当前: {url!r}）")
+
+    from websockets.sync.client import connect  # 延迟导入
+
+    headers = dict(env.get("headers") or {})
+    headers.update(endpoint.get("headers") or {})
+    headers = render_value(headers, ctx)
+    messages = endpoint.get("messages") or []
+    recs: list[dict] = []
+    last_text = ""
+    last_json: Any = None
+    t0 = time.time()
+
+    with connect(url, additional_headers=headers, open_timeout=connect_timeout) as ws:
+        for cfg in messages:
+            send = render_value(cfg.get("send") or "", ctx)
+            expect_timeout = bool(cfg.get("expect_timeout"))
+            to_ms = int(cfg.get("timeout_ms") or 5000)
+            rec: dict = {"send": send, "expect_timeout": expect_timeout, "passed": False}
+            if send:
+                ws.send(send)
+            try:
+                frame = ws.recv(timeout=to_ms / 1000)
+            except TimeoutError:
+                # 超时：期望超时则通过，否则失败
+                rec["passed"] = bool(expect_timeout)
+                rec["received"] = None
+                rec["error"] = None if expect_timeout else "等待响应超时"
+                recs.append(rec)
+                continue
+            # 收到帧
+            rec["received"] = frame
+            text = frame if isinstance(frame, str) else ""
+            last_text = text or last_text
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                parsed = None
+            if parsed is not None:
+                last_json = parsed
+            ass = cfg.get("assertions") or cfg.get("expect") or []
+            if isinstance(ass, dict):
+                ass = [ass]
+            resp_ctx = {"status_code": 101, "headers": {}, "text": text,
+                        "json": parsed, "response_time": 0}
+            results = run_assertions(resp_ctx, ass)
+            rec["assertions"] = results
+            # 期望超时时收到帧 = 失败；否则要求全部断言通过
+            rec["passed"] = (not expect_timeout) and all(a["passed"] for a in results)
+            if not rec["passed"] and not expect_timeout:
+                rec["error"] = "; ".join(a["message"] for a in results if not a["passed"]) or "帧断言失败"
+            recs.append(rec)
+
+    rt_ms = int((time.time() - t0) * 1000)
+    return {
+        "ok": all(r.get("passed") for r in recs) if recs else True,
+        "messages": recs, "text": last_text, "json": last_json,
+        "response_time": rt_ms, "status_code": 101, "headers": {},
+    }
+
+
+def _exec_ws_node(node: dict, state: dict, ep_def: dict, ws_sender: Callable) -> dict:
+    """执行一个 WebSocket request 节点。"""
+    name = node.get("name") or "ws"
+    t0 = time.time()
+    ctx = state["variables"]
+    logs: list[str] = []
+    pre = node.get("pre_script") or ep_def.get("pre_script") or ""
+    if pre:
+        sr = run_sandbox_script(pre, ctx)
+        logs.extend(sr["logs"])
+        ctx.update(sr["variables"])
+
+    url_preview = f"{ep_def.get('base_url','')}{ep_def.get('path','')}"
+    step_rec: dict = {"name": name, "type": "request", "protocol": "ws",
+                      "request": {"protocol": "ws", "url": url_preview},
+                      "status": "running", "logs": logs}
+    try:
+        res = ws_sender(ep_def, ctx, state.get("env") or {})
+        step_rec["messages"] = res.get("messages")
+        resp = {"status_code": 101, "headers": {}, "text": res.get("text") or "",
+                "json": res.get("json"), "response_time": res.get("response_time", 0)}
+        extractors = node.get("extractors") or ep_def.get("extractors") or []
+        step_rec["extracted"] = apply_extractors(resp, extractors, ctx)
+        assertions = node.get("assertions") or ep_def.get("assertions") or []
+        step_rec["assertions"] = run_assertions(resp, assertions)
+
+        failed_ass = [a for a in step_rec["assertions"] if not a["passed"]]
+        msg_failed = [m for m in res.get("messages") or [] if not m.get("passed")]
+        step_rec["status_code"] = 101
+        step_rec["response_time"] = resp["response_time"]
+        if failed_ass or msg_failed:
+            errs = [a["message"] for a in failed_ass]
+            errs += [m.get("error") or "WS 消息断言失败" for m in msg_failed]
+            step_rec["status"] = "failed"
+            step_rec["error"] = "; ".join(e for e in errs if e)
+        else:
+            step_rec["status"] = "passed"
+    except Exception as e:  # 连接/发送错误
+        step_rec["status"] = "failed"
+        step_rec["error"] = f"WebSocket 执行异常: {e}"
+    step_rec["duration_ms"] = int((time.time() - t0) * 1000)
+    return step_rec
+
+
+# ----------------------------- 多格式导出构建器 -----------------------------
+
+def _openapi_path_param(path: str) -> str:
+    """{{var}} → {var}（OpenAPI 路径参数风格）。"""
+    return re.sub(r"\{\{\s*([\w.]+)\s*\}\}", r"{\1}", path or "/")
+
+
+def _split_base(base_url: str) -> tuple[str, str, str]:
+    """从 base_url 拆 (scheme, host, base_path)。"""
+    if not base_url:
+        return "", "", ""
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.\-]*)://([^/]+)(/.*)?$", base_url)
+    if not m:
+        return "", base_url, ""
+    return m.group(1), m.group(2), (m.group(3) or "").rstrip("/")
+
+
+def _sample_schema(obj: Any) -> dict:
+    """从样例值推断宽松 JSON Schema。"""
+    if isinstance(obj, dict):
+        return {"type": "object", "properties": {k: _sample_schema(v) for k, v in obj.items()}}
+    if isinstance(obj, list):
+        return {"type": "array", "items": _sample_schema(obj[0]) if obj else {}}
+    if isinstance(obj, bool):
+        return {"type": "boolean"}
+    if isinstance(obj, int):
+        return {"type": "integer"}
+    if isinstance(obj, float):
+        return {"type": "number"}
+    if obj is None:
+        return {"type": "string", "nullable": True}
+    return {"type": "string"}
+
+
+def _common_parameters(ep: dict) -> list[dict]:
+    params: list[dict] = []
+    for p in ep.get("params") or []:
+        if isinstance(p, dict) and p.get("name") is not None:
+            params.append({"name": str(p["name"]), "in": "query",
+                           "schema": {"type": "string"}, "example": p.get("value", "")})
+    for k, v in (ep.get("headers") or {}).items():
+        params.append({"name": str(k), "in": "header",
+                       "schema": {"type": "string"}, "example": v})
+    return params
+
+
+def _http_endpoints(endpoints: list[dict]) -> list[dict]:
+    return [e for e in (endpoints or []) if (e.get("protocol") or "http").lower() != "ws"]
+
+
+def build_openapi3(endpoints: list[dict], title: str = "导入接口", version: str = "1.0.0") -> dict:
+    """导出 OpenAPI 3.0.3 文档（dict）。"""
+    paths: dict = {}
+    servers: list[dict] = []
+    seen_base: set[str] = set()
+    for ep in _http_endpoints(endpoints):
+        method = (ep.get("method") or "GET").lower()
+        oa_path = _openapi_path_param(ep.get("path") or "/")
+        base = ep.get("base_url") or ""
+        if base and base not in seen_base:
+            seen_base.add(base)
+            servers.append({"url": base})
+        op: dict = {"summary": ep.get("name") or "", "description": ep.get("description") or "",
+                    "parameters": _common_parameters(ep), "responses": {"200": {"description": "OK"}}}
+        body = ep.get("body")
+        if body and method not in ("get", "head"):
+            op["requestBody"] = {"content": {"application/json": {
+                "schema": _sample_schema(body), "example": body}}}
+        paths.setdefault(oa_path, {})[method] = op
+    return {"openapi": "3.0.3", "info": {"title": title, "version": version},
+            "servers": servers or [{"url": "/"}], "paths": paths}
+
+
+def build_swagger2(endpoints: list[dict], title: str = "导入接口", version: str = "1.0.0") -> dict:
+    """导出 Swagger 2.0 文档（dict）。"""
+    paths: dict = {}
+    scheme, host, basepath = "", "", ""
+    for ep in _http_endpoints(endpoints):
+        method = (ep.get("method") or "GET").lower()
+        sw_path = _openapi_path_param(ep.get("path") or "/")
+        if not host and ep.get("base_url"):
+            scheme, host, basepath = _split_base(ep["base_url"])
+        params = _common_parameters(ep)
+        body = ep.get("body")
+        op: dict = {"summary": ep.get("name") or "", "parameters": params,
+                    "responses": {"200": {"description": "OK"}}}
+        if body and method not in ("get", "head"):
+            op["consumes"] = ["application/json"]
+            params.append({"name": "body", "in": "body", "schema": _sample_schema(body)})
+        paths.setdefault(sw_path, {})[method] = op
+    spec: dict = {"swagger": "2.0", "info": {"title": title, "version": version}, "paths": paths}
+    if host:
+        spec["host"] = host
+    if basepath:
+        spec["basePath"] = basepath
+    if scheme in ("http", "https"):
+        spec["schemes"] = [scheme]
+    return spec
+
+
+def _postman_item(ep: dict) -> dict:
+    base = ep.get("base_url") or ""
+    path = ep.get("path") or "/"
+    qarr = []
+    query = []
+    for p in ep.get("params") or []:
+        if isinstance(p, dict) and p.get("name") is not None:
+            query.append({"key": str(p["name"]), "value": str(p.get("value", ""))})
+            qarr.append(f"{p['name']}={p.get('value', '')}")
+    raw_url = base.rstrip("/") + path
+    if qarr:
+        raw_url += ("?" if "?" not in raw_url else "&") + "&".join(qarr)
+    url_obj: dict = {"raw": raw_url}
+    m = re.match(r"^(https?)://([^/]+)(/.*)?$", base)
+    if m:
+        url_obj["protocol"] = m.group(1)
+        url_obj["host"] = m.group(2).split(".")
+        url_obj["path"] = [seg for seg in path.strip("/").split("/") if seg]
+        if query:
+            url_obj["query"] = query
+    headers = [{"key": str(k), "value": str(v)} for k, v in (ep.get("headers") or {}).items()]
+    req: dict = {"method": (ep.get("method") or "GET").upper(), "header": headers, "url": url_obj}
+    body = ep.get("body")
+    if body and (ep.get("method") or "GET").upper() not in ("GET", "HEAD"):
+        req["body"] = {"mode": "raw",
+                       "raw": body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)}
+    return {"name": ep.get("name") or f"{ep.get('method','GET')} {path}", "request": req}
+
+
+def build_postman_collection(endpoints: list[dict], name: str = "API Collection") -> dict:
+    """导出 Postman Collection v2.1（dict，按 folder 分组层级）。"""
+    folders: dict[str, list] = {}
+    flat: list[dict] = []
+    for ep in _http_endpoints(endpoints):
+        item = _postman_item(ep)
+        fld = ep.get("folder") or ""
+        if fld:
+            folders.setdefault(fld, []).append(item)
+        else:
+            flat.append(item)
+    item_arr = [{"name": fname, "item": items} for fname, items in folders.items()]
+    item_arr.extend(flat)
+    return {"info": {"name": name,
+                     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+            "item": item_arr}
+
+
+def export_endpoints(endpoints: list[dict], fmt: str, title: str = "导入接口") -> tuple[str, Any, str]:
+    """统一导出入口。返回 (serializer, spec_obj, media_type)。
+
+    serializer ∈ json / yaml。
+    fmt ∈ openapi3_json / openapi3_yaml / swagger2 / postman21。
+    """
+    fmt = (fmt or "").lower()
+    if fmt in ("openapi3_json", "openapi3", "openapi", "oas3"):
+        return "json", build_openapi3(endpoints, title=title), "application/json"
+    if fmt in ("openapi3_yaml", "openapi_yaml", "oas3_yaml"):
+        return "yaml", build_openapi3(endpoints, title=title), "application/yaml"
+    if fmt in ("swagger2", "swagger", "openapi2"):
+        return "json", build_swagger2(endpoints, title=title), "application/json"
+    if fmt in ("postman21", "postman", "postman2.1"):
+        return "json", build_postman_collection(endpoints, name=title), "application/json"
+    raise ValueError(f"未知导出格式: {fmt}（支持 openapi3_json/openapi3_yaml/swagger2/postman21）")
+
+
+# ----------------------------- Fiddler SAZ 导入解析器 -----------------------------
+
+def _decode_http_bytes(b: bytes) -> str:
+    """依次尝试常见编码解码原始 HTTP 字节。"""
+    for enc in ("utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-8", "latin-1"):
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return b.decode("latin-1", errors="replace")
+
+
+def _safe_zip_member(name: str) -> bool:
+    """zip-slip 防护：拒绝绝对路径 / 盘符 / .. 穿越。仅做名称白名单，不落盘。"""
+    norm = name.replace("\\", "/")
+    if norm.startswith("/") or norm[1:2] == ":":
+        return False
+    if any(seg == ".." for seg in norm.split("/")):
+        return False
+    return True
+
+
+def _parse_fiddler_raw_request(b: bytes) -> dict | None:
+    """从 Fiddler 原始会话字节解析一个 HTTP 请求端点。"""
+    text = _decode_http_bytes(b).replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines) and lines[i].strip() == "":
+        i += 1
+    if i >= len(lines):
+        return None
+    parts = lines[i].strip().split()
+    if len(parts) < 3:
+        return None
+    method = parts[0].upper()
+    if method not in _WS_REQ_METHODS:
+        return None  # 多半是响应块（HTTP/1.1 200），跳过
+    target = parts[1]
+    i += 1
+    headers: dict[str, str] = {}
+    while i < len(lines) and lines[i].strip() != "":
+        kv = lines[i].split(":", 1)
+        if len(kv) == 2:
+            headers[kv[0].strip()] = kv[1].strip()
+        i += 1
+    i += 1  # 跳过空行
+    body_lines: list[str] = []
+    while i < len(lines):
+        if re.match(r"^HTTP/\d", lines[i]):  # 响应块开始
+            break
+        body_lines.append(lines[i])
+        i += 1
+    body = "\n".join(body_lines).strip()
+
+    if "?" in target:
+        path, qs = target.split("?", 1)
+    else:
+        path, qs = target, ""
+    params: list[dict] = []
+    from urllib.parse import unquote
+    for pair in qs.split("&"):
+        if not pair:
+            continue
+        k, v = (pair.split("=", 1) + [""])[:2] if "=" in pair else (pair, "")
+        params.append({"name": unquote(k), "value": unquote(v)})
+    host = headers.get("Host") or headers.get("host") or ""
+    base_url = f"http://{host}" if host else ""
+    parsed_body: Any = None
+    if body:
+        try:
+            parsed_body = json.loads(body)
+        except Exception:
+            parsed_body = body
+    return {
+        "name": f"{method} {path}", "method": method, "path": path or "/",
+        "base_url": base_url, "headers": headers, "params": params,
+        "body": parsed_body, "protocol": "http",
+    }
+
+
+def parse_saz(data: str | bytes) -> list[dict]:
+    """解析 Fiddler SAZ（zip）→ 端点列表。
+
+    data 为 base64 字符串或原始 bytes。仅读取内存流、路径白名单校验，防 zip-slip。
+    """
+    if isinstance(data, str):
+        joined = "".join(data.split())
+        try:
+            raw = base64.b64decode(joined, validate=True)
+        except Exception:
+            raw = data.encode("utf-8", errors="ignore")
+    else:
+        raw = data
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except Exception as e:
+        raise ValueError(f"SAZ 不是有效的 zip 包: {e}") from e
+
+    endpoints: list[dict] = []
+    seen: set[str] = set()
+    with zf:
+        for name in zf.namelist():
+            if name.endswith("/") or not _safe_zip_member(name):
+                continue
+            norm = "/" + name.replace("\\", "/")
+            if "/raw/" not in norm:
+                continue
+            try:
+                raw_bytes = zf.read(name)
+            except Exception:
+                continue
+            ep = _parse_fiddler_raw_request(raw_bytes)
+            if not ep:
+                continue
+            key = f"{ep['method']} {ep['path']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            ep["folder"] = "SAZ"
+            endpoints.append(ep)
+    if not endpoints:
+        raise ValueError("SAZ 中未解析到接口")
+    return endpoints

@@ -149,6 +149,14 @@ def _migrate(engine) -> None:
                     conn.execute(sa.text("ALTER TABLE agent_configs ADD COLUMN runner_kind VARCHAR(32) DEFAULT 'builtin'"))
                 if "rule_config" not in acols:
                     conn.execute(sa.text("ALTER TABLE agent_configs ADD COLUMN rule_config JSON DEFAULT '{}'"))
+        # api_endpoints：五期新增 protocol（http/ws），存量库幂等补列；P1-3 补 messages(WS 消息序列)
+        if insp.has_table("api_endpoints"):
+            ecols = {c["name"] for c in insp.get_columns("api_endpoints")}
+            with engine.begin() as conn:
+                if "protocol" not in ecols:
+                    conn.execute(sa.text("ALTER TABLE api_endpoints ADD COLUMN protocol VARCHAR(8) DEFAULT 'http'"))
+                if "messages" not in ecols:
+                    conn.execute(sa.text("ALTER TABLE api_endpoints ADD COLUMN messages JSON DEFAULT '[]'"))
         # 四期「智能层」7 张全新表：create_all 会自动建表；此处按同一幂等模式兜底，
         # 若旧库因任何原因已存在同名表但缺列，则补齐（SQLite/PG 双兼容，无 PG 专有语法）。
         phase4_tables = {
@@ -192,7 +200,55 @@ def _migrate(engine) -> None:
                 ("created_at", "DATETIME"),
             ],
         }
-        for table, columns in phase4_tables.items():
+        # 五期 9 张全新表：同一幂等模式兜底（新库 create_all 完整建表，此处仅补存量缺列）。
+        phase5_tables = {
+            "data_factory_funcs": [
+                ("name", "VARCHAR(128)"), ("category", "VARCHAR(64) DEFAULT ''"),
+                ("builtin", "BOOLEAN DEFAULT 1"), ("description", "TEXT"),
+                ("signature", "VARCHAR(256) DEFAULT ''"), ("example", "TEXT DEFAULT ''"),
+                ("tags", "VARCHAR(256) DEFAULT ''"), ("favorite", "BOOLEAN DEFAULT 0"),
+                ("expr", "TEXT"), ("created_at", "DATETIME"),
+            ],
+            "data_factory_history": [
+                ("user_id", "VARCHAR(64) DEFAULT ''"), ("func_name", "VARCHAR(128)"),
+                ("args", "JSON"), ("result", "TEXT"), ("created_at", "DATETIME"),
+            ],
+            "knowledge_feedback": [
+                ("chunk_id", "INTEGER"), ("query", "VARCHAR(512) DEFAULT ''"),
+                ("user_id", "VARCHAR(64) DEFAULT ''"), ("vote", "INTEGER DEFAULT 1"),
+                ("created_at", "DATETIME"),
+            ],
+            "app_devices": [
+                ("serial", "VARCHAR(128)"), ("name", "VARCHAR(128) DEFAULT ''"),
+                ("platform", "VARCHAR(32) DEFAULT ''"), ("status", "VARCHAR(16) DEFAULT 'idle'"),
+                ("capabilities", "JSON"), ("last_heartbeat_at", "DATETIME"), ("created_at", "DATETIME"),
+            ],
+            "app_cases": [
+                ("project_id", "INTEGER"), ("name", "VARCHAR(128)"), ("steps", "JSON"),
+                ("created_at", "DATETIME"), ("updated_at", "DATETIME"),
+            ],
+            "app_runs": [
+                ("app_case_id", "INTEGER DEFAULT 0"), ("status", "VARCHAR(16) DEFAULT 'pending'"),
+                ("result", "JSON"), ("created_at", "DATETIME"),
+            ],
+            "refresh_tokens": [
+                ("user_id", "VARCHAR(64)"), ("token_hash", "VARCHAR(128)"),
+                ("expires_at", "DATETIME"), ("revoked", "BOOLEAN DEFAULT 0"),
+                ("created_at", "DATETIME"),
+            ],
+            "review_comments": [
+                ("project_id", "INTEGER"), ("case_id", "INTEGER"),
+                ("case_type", "VARCHAR(16) DEFAULT 'functional'"), ("parent_id", "INTEGER DEFAULT 0"),
+                ("author", "VARCHAR(64)"), ("content", "TEXT"),
+                ("template_type", "VARCHAR(32) DEFAULT ''"), ("created_at", "DATETIME"),
+            ],
+            "system_settings": [
+                ("key", "VARCHAR(128)"), ("value", "TEXT"), ("category", "VARCHAR(64) DEFAULT ''"),
+                ("enabled", "BOOLEAN DEFAULT 1"), ("updated_at", "DATETIME"),
+            ],
+        }
+        all_tables = {**phase4_tables, **phase5_tables}
+        for table, columns in all_tables.items():
             if not insp.has_table(table):
                 continue  # 新库由 create_all 完整建表
             existing = {c["name"] for c in insp.get_columns(table)}

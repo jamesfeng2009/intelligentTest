@@ -1,0 +1,247 @@
+{
+  "prompt_context": "【已发布业务规则（可作为生成事实）】\n- kb://products#create: POST /api/v1/products 创建商品成功返回 201，body.id 非空，回 Location 头。 [route POST /api/v1/products]\n- kb://products#list: GET /api/v1/products 返回商品数组，含分页 meta，item 带 price 字段。 [route GET /api/v1/products]\n- kb://products#read: GET /api/v1/products/{id} 返回单商品详情，不暴露敏感字段。 [route GET /api/v1/products/{id}]\n- kb://auth#login: POST /api/v1/auth/login 成功返回访问 token，有效期约 8h。 [route POST /api/v1/auth/login]\n- kb://auth#me: GET /api/v1/auth/me 返回当前用户，role 字段标识角色。 [route GET /api/v1/auth/me]\n- kb://products#delete: DELETE /api/v1/products/{id} 返回 204，商品被移除。 [route DELETE /api/v1/products/{id}]",
+  "generation": [
+    {
+      "case": "create_product",
+      "endpoint": [
+        "POST",
+        "/api/v1/products"
+      ],
+      "assertions": [
+        {
+          "assertion": "expected status code 201",
+          "source_ref": "kb://products#create",
+          "confidence": 0.92
+        },
+        {
+          "assertion": "expected body.id is not null",
+          "source_ref": "kb://products#create",
+          "confidence": 0.9
+        },
+        {
+          "assertion": "expected content-type is json",
+          "source_ref": "kb://products#create",
+          "confidence": 0.88
+        },
+        {
+          "assertion": "expected location header present",
+          "source_ref": "kb://products#create",
+          "confidence": 0.8,
+          "guard_action": "regenerated_with_source_ref"
+        },
+        {
+          "assertion": "expected audit log recorded",
+          "source_ref": "kb://products#create",
+          "confidence": 0.7
+        }
+      ]
+    },
+    {
+      "case": "list_products",
+      "endpoint": [
+        "GET",
+        "/api/v1/products"
+      ],
+      "assertions": [
+        {
+          "assertion": "expected status code 200",
+          "source_ref": "kb://products#list",
+          "confidence": 0.92
+        },
+        {
+          "assertion": "expected body is array",
+          "source_ref": "kb://products#list",
+          "confidence": 0.9
+        },
+        {
+          "assertion": "expected item has price field",
+          "source_ref": "kb://products#list",
+          "confidence": 0.85
+        },
+        {
+          "assertion": "expected total matches count",
+          "source_ref": "kb://products#list",
+          "confidence": 0.8,
+          "guard_action": "regenerated_with_source_ref"
+        },
+        {
+          "assertion": "expected pagination meta present",
+          "source_ref": "kb://products#list",
+          "confidence": 0.82
+        }
+      ]
+    },
+    {
+      "case": "login",
+      "endpoint": [
+        "POST",
+        "/api/v1/auth/login"
+      ],
+      "assertions": [
+        {
+          "assertion": "expected status code 200",
+          "source_ref": "kb://auth#login",
+          "confidence": 0.93
+        },
+        {
+          "assertion": "expected token returned",
+          "source_ref": "kb://auth#login",
+          "confidence": 0.9
+        },
+        {
+          "assertion": "expected user.role is admin",
+          "source_ref": "kb://auth#me",
+          "confidence": 0.7
+        },
+        {
+          "assertion": "expected set-cookie present",
+          "source_ref": "kb://auth#login",
+          "confidence": 0.66
+        },
+        {
+          "assertion": "expected expires ~8h",
+          "source_ref": "kb://auth#login",
+          "confidence": 0.62
+        }
+      ]
+    },
+    {
+      "case": "read_product",
+      "endpoint": [
+        "GET",
+        "/api/v1/nothing"
+      ],
+      "endpoint_guard": "residual_hallucinated",
+      "assertions": [
+        {
+          "assertion": "expected status code 200",
+          "source_ref": "kb://products#read",
+          "confidence": 0.9
+        },
+        {
+          "assertion": "expected body has detail field",
+          "source_ref": "kb://products#read",
+          "confidence": 0.88
+        },
+        {
+          "assertion": "expected price is number",
+          "source_ref": "kb://products#read",
+          "confidence": 0.85
+        },
+        {
+          "assertion": "expected no sensitive fields",
+          "source_ref": "kb://products#read",
+          "confidence": 0.8
+        },
+        {
+          "assertion": "expected cache header absent",
+          "source_ref": "kb://products#read",
+          "confidence": 0.8,
+          "guard_action": "regenerated_with_source_ref"
+        }
+      ]
+    },
+    {
+      "case": "delete_product",
+      "endpoint": [
+        "DELETE",
+        "/api/v1/products/{id}"
+      ],
+      "assertions": [
+        {
+          "assertion": "expected status code 204",
+          "source_ref": "kb://products#delete",
+          "confidence": 0.9
+        },
+        {
+          "assertion": "expected body empty",
+          "source_ref": "kb://products#delete",
+          "confidence": 0.85
+        },
+        {
+          "assertion": "expected item removed",
+          "source_ref": "kb://products#delete",
+          "confidence": 0.85
+        },
+        {
+          "assertion": "expected no soft delete",
+          "source_ref": "kb://products#delete",
+          "confidence": 0.8
+        },
+        {
+          "assertion": "expected coupon discount applied",
+          "source_ref": "",
+          "confidence": 0.45,
+          "isolated": true,
+          "guard_action": "isolated_low_confidence"
+        }
+      ]
+    }
+  ],
+  "guard_audit": [
+    {
+      "case": "create_product",
+      "feedback_round": 1,
+      "feedback_text": "【第 1 次程序校验未通过，请按以下错误修正后重新输出完整 JSON】",
+      "issues": [
+        "断言缺有效出处: 'expected location header present'"
+      ]
+    },
+    {
+      "case": "create_product",
+      "action": "reassigned",
+      "assertion": "expected location header present",
+      "to": "kb://products#create"
+    },
+    {
+      "case": "list_products",
+      "feedback_round": 1,
+      "feedback_text": "【第 1 次程序校验未通过，请按以下错误修正后重新输出完整 JSON】",
+      "issues": [
+        "断言缺有效出处: 'expected total matches count'"
+      ]
+    },
+    {
+      "case": "list_products",
+      "action": "reassigned",
+      "assertion": "expected total matches count",
+      "to": "kb://products#list"
+    },
+    {
+      "case": "read_product",
+      "feedback_round": 1,
+      "feedback_text": "【第 1 次程序校验未通过，请按以下错误修正后重新输出完整 JSON】",
+      "issues": [
+        "断言缺有效出处: 'expected cache header absent'"
+      ]
+    },
+    {
+      "case": "read_product",
+      "action": "reassigned",
+      "assertion": "expected cache header absent",
+      "to": "kb://products#read"
+    },
+    {
+      "case": "read_product",
+      "action": "endpoint_left_suspect",
+      "ref": [
+        "GET",
+        "/api/v1/nothing"
+      ],
+      "reason": "无已发布路由可映射，离线 dry-run 不可证伪，保留为残余幻觉"
+    },
+    {
+      "case": "delete_product",
+      "feedback_round": 1,
+      "feedback_text": "【第 1 次程序校验未通过，请按以下错误修正后重新输出完整 JSON】",
+      "issues": [
+        "断言缺有效出处: 'expected coupon discount applied'"
+      ]
+    },
+    {
+      "case": "delete_product",
+      "action": "isolated",
+      "assertion": "expected coupon discount applied"
+    }
+  ]
+}

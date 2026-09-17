@@ -12,5 +12,12 @@ uvicorn>=0.29
 # Web 平台存储层（T36/T37/T39）
 sqlalchemy>=2.0
 minio>=7.2
+# WebSocket 协议接口测试（P1-3，纯 Python 同步客户端）
+websockets>=12.0
 # PostgreSQL 生产数据库驱动（DATABASE_URL 指向 PG 时必需）
 psycopg[binary]>=3.1
+# P1-1 知识上传 PDF/Word 文本抽取（纯 Python，无系统依赖）
+python-docx>=1.1
+pdfminer.six>=20231228
+# FastAPI 文件上传（multipart/form-data，P1-1 upload-file 端点需要）
+python-multipart>=0.0.9

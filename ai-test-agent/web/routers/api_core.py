@@ -5,15 +5,18 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..db import get_session
 from .auth import require_role
 from agents import api_flow
+
+import yaml  # 导出 YAML 用（requirements 已含 pyyaml）
 
 router = APIRouter()
 
@@ -23,7 +26,9 @@ router = APIRouter()
 def _ep_dict(o: m.ApiEndpoint) -> dict:
     return {
         "id": o.id, "project_id": o.project_id, "folder": o.folder, "name": o.name,
-        "method": o.method, "path": o.path, "base_url": o.base_url,
+        "method": o.method, "path": o.path, "protocol": getattr(o, "protocol", "http") or "http",
+        "messages": getattr(o, "messages", None) or [],
+        "base_url": o.base_url,
         "headers": o.headers or {}, "params": o.params or [], "body": o.body or {},
         "pre_script": o.pre_script or "", "post_script": o.post_script or "",
         "assertions": o.assertions or [], "extractors": o.extractors or [],
@@ -75,6 +80,32 @@ def list_endpoints(project_id: int | None = None, folder: str | None = None,
     return [_ep_dict(o) for o in query.limit(500).all()]
 
 
+@router.get("/api-endpoints/export")
+def export_endpoints(project_id: int = 0, format: str = "openapi3_json",
+                     db: Session = Depends(get_session),
+                     user: dict = Depends(require_role("task", "r"))):
+    """导出项目接口为 OpenAPI3(JSON/YAML) / Swagger2 / Postman v2.1，直接下载文件。"""
+    query = db.query(m.ApiEndpoint)
+    if project_id:
+        query = query.filter_by(project_id=project_id)
+    eps = [_ep_dict(o) for o in query.limit(2000).all()]
+    try:
+        serializer, spec, media_type = api_flow.export_endpoints(eps, format, title="API 接口库")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if serializer == "yaml":
+        body = yaml.safe_dump(spec, allow_unicode=True, sort_keys=False)
+        filename = "openapi3.yaml"
+    else:
+        body = json.dumps(spec, ensure_ascii=False, indent=2)
+        filename = {
+            "swagger2": "swagger2.json",
+            "postman21": "postman_collection.json",
+        }.get((format or "").lower(), "openapi3.json")
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    return Response(content=body, media_type=media_type, headers=headers)
+
+
 @router.post("/api-endpoints", status_code=201)
 def create_endpoint(body: dict, db: Session = Depends(get_session),
                     user: dict = Depends(require_role("task", "w"))):
@@ -86,6 +117,8 @@ def create_endpoint(body: dict, db: Session = Depends(get_session),
         project_id=body.get("project_id") or 1,
         folder=body.get("folder") or "", name=str(body["name"]).strip(),
         method=str(body.get("method") or "GET").upper(), path=body["path"],
+        protocol=(body.get("protocol") or "http").lower(),
+        messages=body.get("messages") or [],
         base_url=body.get("base_url") or "", headers=body.get("headers") or {},
         params=body.get("params") or [], body=body.get("body") or {},
         pre_script=body.get("pre_script") or "", post_script=body.get("post_script") or "",
@@ -102,8 +135,9 @@ def update_endpoint(eid: int, body: dict, db: Session = Depends(get_session),
     o = db.get(m.ApiEndpoint, eid)
     if o is None:
         raise HTTPException(404, "接口不存在")
-    fields = ["folder", "name", "method", "path", "base_url", "headers", "params",
-              "body", "pre_script", "post_script", "assertions", "extractors", "description"]
+    fields = ["folder", "name", "method", "path", "protocol", "messages", "base_url",
+              "headers", "params", "body", "pre_script", "post_script", "assertions",
+              "extractors", "description"]
     for k in fields:
         if k in body:
             setattr(o, k, body[k])
@@ -296,7 +330,10 @@ def delete_case(cid: int, db: Session = Depends(get_session),
 @router.post("/api-import")
 def import_endpoints(body: dict, db: Session = Depends(get_session),
                      user: dict = Depends(require_role("task", "w"))):
-    """导入 Postman v2.1 / cURL / HAR，批量建 api_endpoints。"""
+    """导入 Postman v2.1 / cURL / HAR / Fiddler SAZ，批量建 api_endpoints。
+
+    SAZ 为 zip 二进制，content 传 base64 文本（防 zip-slip）。
+    """
     kind = body.get("kind") or body.get("type") or ""
     text = body.get("content") or body.get("text") or ""
     project_id = body.get("project_id") or 1

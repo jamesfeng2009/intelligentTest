@@ -123,6 +123,13 @@ class RagQueryIn(BaseModel):
     doc_types: list[str] | None = None
 
 
+class KnowledgeFeedbackIn(BaseModel):
+    chunk_id: int
+    query: str = ""
+    vote: int = Field(...)  # 1=赞 / -1=踩
+    user_id: str = ""
+
+
 # ---------------- 评估 ----------------
 class ReviewIn(BaseModel):
     status: str  # approved/rejected

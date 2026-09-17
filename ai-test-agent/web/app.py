@@ -12,6 +12,7 @@ from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.orm import Session
 
 from .db import get_session, init_db
 from .routers import auth  # 登录/鉴权函数直连；其余业务路由由下方自动发现挂载
@@ -51,11 +52,24 @@ def health():
 
 # 认证
 @app.post("/api/auth/login")
-def login(body: dict):
+def login(body: dict, db: Session = Depends(get_session)):
     info = auth.authenticate(str(body.get("username", "")), str(body.get("password", "")))
     if info is None:
         raise HTTPException(401, "用户名或密码错误")
+    # P2-3：登录同时下发 refresh token（旧前端只用 info["token"] 仍完全兼容）
+    raw_refresh, expires = auth.issue_refresh_token(db, info["username"])
+    info["refresh_token"] = raw_refresh
+    info["refresh_expires_at"] = expires.isoformat()
     return info
+
+
+@app.post("/api/auth/refresh")
+def refresh(body: dict, db: Session = Depends(get_session)):
+    """P2-3：access 过期后用 refresh 换新 access（refresh 轮换，旧 refresh 重放被拒）。"""
+    raw = str(body.get("refresh_token", "") or "")
+    if not raw:
+        raise HTTPException(401, "缺少 refresh_token")
+    return auth.rotate_refresh_token(db, raw)
 
 
 @app.get("/api/auth/me")

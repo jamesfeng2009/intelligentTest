@@ -412,6 +412,8 @@ class ApiEndpoint(Base):
     name: Mapped[str] = mapped_column(String(200))
     method: Mapped[str] = mapped_column(String(8), default="GET")
     path: Mapped[str] = mapped_column(String(512))
+    protocol: Mapped[str] = mapped_column(String(8), default="http")  # http/ws
+    messages: Mapped[list] = mapped_column(JSON, default=list)  # WS 消息序列 [{send, expect_timeout, timeout_ms, assertions}]
     base_url: Mapped[str] = mapped_column(String(512), default="")
     headers: Mapped[dict] = mapped_column(JSON, default=dict)
     params: Mapped[list] = mapped_column(JSON, default=list)
@@ -578,3 +580,114 @@ class CaseRevision(Base):
     proposed_by: Mapped[str] = mapped_column(String(16), default="llm")  # llm/human
     status: Mapped[str] = mapped_column(String(16), default="draft")  # draft/approved/rejected
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+# ---------------- 五期：数据工厂 / 知识反馈 / App 设备用例运行 ----------------
+class DataFactoryFunc(Base):
+    __tablename__ = "data_factory_funcs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    category: Mapped[str] = mapped_column(String(64), default="")
+    builtin: Mapped[bool] = mapped_column(Boolean, default=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    signature: Mapped[str] = mapped_column(String(256), default="")
+    example: Mapped[str] = mapped_column(Text, default="")
+    tags: Mapped[str] = mapped_column(String(256), default="")
+    favorite: Mapped[bool] = mapped_column(Boolean, default=False)
+    expr: Mapped[str] = mapped_column(Text, default="")  # 自定义函数表达式（builtin=False 时使用）
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class DataFactoryHistory(Base):
+    __tablename__ = "data_factory_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), default="")
+    func_name: Mapped[str] = mapped_column(String(128))
+    args: Mapped[dict] = mapped_column(JSON, default=dict)
+    result: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class KnowledgeFeedback(Base):
+    __tablename__ = "knowledge_feedback"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chunk_id: Mapped[int] = mapped_column(Integer, index=True)
+    query: Mapped[str] = mapped_column(String(512), default="")
+    user_id: Mapped[str] = mapped_column(String(64), default="")
+    vote: Mapped[int] = mapped_column(Integer, default=1)  # 1=赞 / -1=踩
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+# ---------------- 五期：App 设备 / 用例 / 运行 ----------------
+class AppDevice(Base):
+    __tablename__ = "app_devices"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    serial: Mapped[str] = mapped_column(String(128), unique=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    platform: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="idle")  # idle/busy/offline
+    capabilities: Mapped[dict] = mapped_column(JSON, default=dict)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class AppCase(Base):
+    __tablename__ = "app_cases"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    steps: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class AppRun(Base):
+    __tablename__ = "app_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    app_case_id: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+# ---------------- 五期：认证令牌 / 评审评论 / 系统设置 ----------------
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class ReviewComment(Base):
+    __tablename__ = "review_comments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    case_id: Mapped[int] = mapped_column(Integer, index=True)
+    case_type: Mapped[str] = mapped_column(String(16), default="functional")  # functional/api/ui
+    parent_id: Mapped[int] = mapped_column(Integer, default=0)
+    author: Mapped[str] = mapped_column(String(64))
+    content: Mapped[str] = mapped_column(Text, default="")
+    template_type: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class SystemSetting(Base):
+    __tablename__ = "system_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), unique=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(64), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now)

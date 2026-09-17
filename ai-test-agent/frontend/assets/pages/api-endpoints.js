@@ -36,6 +36,7 @@ window.PAGES['api-endpoints'] = function (parts, el) {
 
   function blank() {
     return { id: 0, project_id: state.projectId, folder: '默认', name: '', method: 'GET', path: '/', base_url: '',
+      protocol: 'http', messages: [],
       headers: {}, params: [], body: {}, pre_script: '', post_script: '', assertions: [], extractors: [], description: '' };
   }
 
@@ -50,7 +51,8 @@ window.PAGES['api-endpoints'] = function (parts, el) {
     el.innerHTML = `
       <div style="display:flex;gap:14px;align-items:center;margin-bottom:12px;flex-wrap:wrap">
         <button class="btn primary" onclick="__apiEndNew()">+ 新建接口</button>
-        <button class="btn ghost" onclick="__apiEndImport()">导入 Postman/cURL/HAR</button>
+        <button class="btn ghost" onclick="__apiEndImport()">导入 Postman/cURL/HAR/SAZ</button>
+        <button class="btn ghost" onclick="__apiEndExport()">导出 OpenAPI/Swagger/Postman</button>
         <button class="btn ghost" onclick="loadApiEnd()">刷新</button>
         <span class="muted" style="margin-left:auto">共 ${(state.list||[]).length} 个接口</span>
       </div>
@@ -66,7 +68,7 @@ window.PAGES['api-endpoints'] = function (parts, el) {
         <div class="card" style="width:680px;max-height:85vh;overflow:auto">
           <h3>导入接口</h3>
           <div class="form-row"><label>类型</label><select id="imp-kind">
-            <option value="postman">Postman Collection v2.1</option><option value="curl">cURL 命令</option><option value="har">HAR（浏览器导出）</option></select></div>
+            <option value="postman">Postman Collection v2.1</option><option value="curl">cURL 命令</option><option value="har">HAR（浏览器导出）</option><option value="saz">Fiddler SAZ（base64）</option></select></div>
           <div class="form-row"><label>目录名</label><input id="imp-folder" class="ipt" value="导入"></div>
           <div class="form-row"><label>内容</label><textarea id="imp-text" rows="10" class="ipt" placeholder='粘贴 JSON / cURL 命令 / .har 文本'></textarea></div>
           <button class="btn primary" onclick="__apiEndDoImport()">解析并导入</button>
@@ -78,7 +80,7 @@ window.PAGES['api-endpoints'] = function (parts, el) {
 
   function editorHtml(c) {
     const tabs = [['params','参数'],['headers','头'],['body','Body'],['pre','前置脚本'],['post','后置脚本'],
-                  ['assertions','断言'],['extractors','提取'],['desc','说明']];
+                  ['assertions','断言'],['extractors','提取'],['wsmsg','WS消息'],['desc','说明']];
     const paramsArr = Array.isArray(c.params) ? c.params : [];
     const paramsRows = paramsArr.map((p,i) => `
       <tr><td><input class="ipt ep-pk" value="${__apiEndEsc(p.name||'')}" placeholder="参数名"></td>
@@ -116,6 +118,16 @@ window.PAGES['api-endpoints'] = function (parts, el) {
       <table><thead><tr><th>变量名</th><th>来源</th><th>路径/Key</th><th>默认值</th><th></th></tr></thead><tbody id="ep-ext">${extRows}</tbody></table>
       <button class="btn ghost small" style="margin-top:8px" onclick="__apiEndAddExt()">+ 提取器</button>
       <div class="hint">5 类提取：body/header/cookie/status_code/response_time。提取不到时用默认值，不中断。</div>`;
+    else if (state.tab === 'wsmsg') {
+      if ((c.protocol||'http') !== 'ws') tabBody = `<div class="hint" style="padding:20px">仅 WebSocket 接口（协议选 ws）使用消息序列。请先在上方把协议切到 ws。</div>`;
+      else {
+        const wsRows = (c.messages||[]).map((m,i) => wsRowHtml(m,i)).join('');
+        tabBody = `
+      <table><thead><tr><th>发送内容</th><th>期望响应包含</th><th>超时即通过</th><th></th></tr></thead><tbody id="ep-ws">${wsRows}</tbody></table>
+      <button class="btn ghost small" style="margin-top:8px" onclick="__apiEndAddWs()">+ 消息</button>
+      <div class="hint">按序列发送并等待回包；发送内容支持 {{var}}。勾选「超时即通过」表示期望不回包（静默断言）。base_url 须为 ws:// 或 wss://。</div>`;
+      }
+    }
     else tabBody = `<textarea id="ep-desc" class="ipt" rows="10" style="width:100%" placeholder="接口说明">${__apiEndEsc(c.description||'')}</textarea>`;
 
     return `
@@ -123,7 +135,9 @@ window.PAGES['api-endpoints'] = function (parts, el) {
         <input id="ep-name" class="ipt" style="flex:2;min-width:160px" value="${__apiEndEsc(c.name)}" placeholder="接口名称">
         <select id="ep-method" class="ipt" style="width:90px">
           ${['GET','POST','PUT','DELETE','PATCH'].map(m=>`<option ${c.method===m?'selected':''}>${m}</option>`).join('')}</select>
-        <input id="ep-path" class="ipt" style="flex:2;min-width:160px" value="${__apiEndEsc(c.path)}" placeholder="/api/path">
+        <select id="ep-protocol" class="ipt" style="width:100px" title="接口协议">
+          ${[['http','HTTP'],['ws','WebSocket']].map(([v,n])=>`<option value="${v}" ${(c.protocol||'http')===v?'selected':''}>${n}</option>`).join('')}</select>
+        <input id="ep-path" class="ipt" style="flex:2;min-width:160px" value="${__apiEndEsc(c.path)}" placeholder="/api/path 或 /ws">
         <input id="ep-base" class="ipt" style="flex:2;min-width:160px" value="${__apiEndEsc(c.base_url||'')}" placeholder="base_url（可空，走环境）">
         <input id="ep-folder" class="ipt" style="width:110px" value="${__apiEndEsc(c.folder||'')}" placeholder="目录">
       </div>
@@ -153,10 +167,23 @@ window.PAGES['api-endpoints'] = function (parts, el) {
       <td><button class="btn ghost small" onclick="this.closest('tr').remove()">删</button></td></tr>`;
   }
 
+  // WS 消息序列：UI 用 {send, expect, expect_timeout}，执行器按需展开为 assertions
+  function wsRowHtml(m, i) {
+    const expectText = typeof m.expect === 'string' ? m.expect
+      : (m.assertions && m.assertions[0] && m.assertions[0].expected) || '';
+    return `<tr>
+      <td><input class="ipt ep-ws-send" value="${__apiEndEsc(m.send||'')}" placeholder='发送内容，支持 {{var}}'></td>
+      <td><input class="ipt ep-ws-expect" value="${__apiEndEsc(expectText)}" placeholder='期望响应包含'></td>
+      <td><input type="checkbox" class="ep-ws-timeout" ${m.expect_timeout?'checked':''}></td>
+      <td><button class="btn ghost small" onclick="this.closest('tr').remove()">删</button></td></tr>`;
+  }
+
   function collect() {
     const c = state.cur;
     c.name = document.getElementById('ep-name').value;
     c.method = document.getElementById('ep-method').value;
+    const protoEl = document.getElementById('ep-protocol');
+    if (protoEl) c.protocol = protoEl.value;
     c.path = document.getElementById('ep-path').value;
     c.base_url = document.getElementById('ep-base').value;
     c.folder = document.getElementById('ep-folder').value;
@@ -185,6 +212,15 @@ window.PAGES['api-endpoints'] = function (parts, el) {
         name: tr.querySelector('.ep-xn').value, from: tr.querySelector('.ep-xf').value,
         path: tr.querySelector('.ep-xp').value, default: tr.querySelector('.ep-xd').value })).filter(x => x.name);
     }
+    if (state.tab === 'wsmsg') {
+      c.messages = [...document.querySelectorAll('#ep-ws tr')].map(tr => {
+        const send = tr.querySelector('.ep-ws-send').value;
+        const expect = tr.querySelector('.ep-ws-expect').value;
+        const expectTimeout = tr.querySelector('.ep-ws-timeout').checked;
+        return { send, expect, expect_timeout: expectTimeout,
+                 assertions: expect ? [{ target: 'body_text', comparator: 'contains', expected: expect }] : [] };
+      }).filter(m => m.send || m.expect || m.expect_timeout);
+    }
     if (state.tab === 'desc') c.description = document.getElementById('ep-desc').value;
   }
 
@@ -197,6 +233,7 @@ window.PAGES['api-endpoints'] = function (parts, el) {
     '<tr><td><input class="ipt ep-hk"></td><td><input class="ipt ep-hv"></td><td><button class="btn ghost small" onclick="this.closest(\'tr\').remove()">删</button></td></tr>'); };
   window.__apiEndAddAss = () => { const tb = document.querySelector('#ep-ass'); if (tb) tb.insertAdjacentHTML('beforeend', assRowHtml({}, tb.children.length)); };
   window.__apiEndAddExt = () => { const tb = document.querySelector('#ep-ext'); if (tb) tb.insertAdjacentHTML('beforeend', extRowHtml({}, tb.children.length)); };
+  window.__apiEndAddWs = () => { const tb = document.querySelector('#ep-ws'); if (tb) tb.insertAdjacentHTML('beforeend', wsRowHtml({}, tb.children.length)); };
 
   window.__apiEndSave = async () => {
     try {
@@ -210,6 +247,23 @@ window.PAGES['api-endpoints'] = function (parts, el) {
   };
   window.__apiEndDel = async id => { if (!confirm('确认删除？')) return; await __apiEndApi('/api-endpoints/' + id, { method: 'DELETE' }); state.cur = null; await load(); };
   window.__apiEndImport = () => { document.getElementById('import-mask').style.display = 'flex'; };
+  window.__apiEndExport = async () => {
+    const fmt = prompt('导出格式：openapi3_json / openapi3_yaml / swagger2 / postman21', 'openapi3_json');
+    if (!fmt) return;
+    try {
+      const headers = { 'Authorization': 'Bearer ' + (localStorage.getItem('at_token') || '') };
+      const r = await fetch('/api/api-endpoints/export?project_id=' + state.projectId + '&format=' + encodeURIComponent(fmt), { headers });
+      if (!r.ok) { throw new Error(await r.text()); }
+      const blob = await r.blob();
+      const cd = r.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="?([^";]+)"?/);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = m ? m[1] : 'export.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (e) { alert('导出失败：' + e.message); }
+  };
   window.__apiEndDoImport = async () => {
     const msg = document.getElementById('imp-msg');
     try {

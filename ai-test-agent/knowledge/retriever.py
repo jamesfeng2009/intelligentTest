@@ -57,8 +57,45 @@ def retrieve(db: Session, project_id: int, question: str, top_k: int = 3,
                        "parent_content": parent_map.get(pid or 0, ""),
                        "score": round(score, 4),
                        "source": source or dtype, "doc_type": dtype})
-    scored.sort(key=lambda x: x["score"], reverse=True)
+    _apply_feedback_rerank(db, scored)
     return scored[:top_k]
+
+
+# P1-4：反馈加权常数。余弦分本身在 [0,1]，负反馈每次 -2、正反馈每次 +1，
+# 量级足以在合并排序阶段翻转相邻结果（词法/向量后端均在 retriever 出口统一重排，不依赖向量库特性）。
+NEG_WEIGHT = 2.0
+POS_WEIGHT = 1.0
+
+
+def _apply_feedback_rerank(db: Session, scored: list[dict]) -> None:
+    """按 KnowledgeFeedback 全局计数重排（SQLite/PG 兼容）。
+
+    对每个命中 chunk：adjusted = 原始余弦分 - 2*踩数 + 1*赞数，再按 adjusted 降序。
+    直接原地修改 scored 的 score 字段并排序；无反馈时等价于原排序。
+    """
+    if not scored:
+        return
+    from sqlalchemy import func, select
+
+    from web.models import KnowledgeFeedback
+
+    chunk_ids = [s["chunk_id"] for s in scored]
+    rows = db.execute(
+        select(KnowledgeFeedback.chunk_id, KnowledgeFeedback.vote, func.count())
+        .where(KnowledgeFeedback.chunk_id.in_(chunk_ids))
+        .group_by(KnowledgeFeedback.chunk_id, KnowledgeFeedback.vote)
+    ).all()
+    pos: dict[int, int] = {}
+    neg: dict[int, int] = {}
+    for cid, vote, cnt in rows:
+        if vote < 0:
+            neg[int(cid)] = neg.get(int(cid), 0) + int(cnt)
+        else:
+            pos[int(cid)] = pos.get(int(cid), 0) + int(cnt)
+    for s in scored:
+        cid = s["chunk_id"]
+        s["score"] = round(s["score"] - NEG_WEIGHT * neg.get(cid, 0) + POS_WEIGHT * pos.get(cid, 0), 4)
+    scored.sort(key=lambda x: x["score"], reverse=True)
 
 
 def build_rag_context(retrieved: list[dict]) -> str:

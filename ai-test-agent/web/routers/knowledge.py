@@ -1,32 +1,33 @@
-"""知识库 RAG 路由（T40-T43）：上传解析分片 / 列表 / 检索 / RAG 生成 / 召回评估。"""
+"""知识库 RAG 路由（T40-T43 + P1-1/P1-4）：上传解析分片 / 列表 / 检索 / RAG 生成 / 召回评估 / 反馈。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from ..db import get_session
-from ..models import KnowledgeChunk, KnowledgeDoc
-from ..schemas import KnowledgeDocOut, KnowledgeUploadIn, RagQueryIn
+from ..models import KnowledgeChunk, KnowledgeDoc, KnowledgeFeedback
+from ..schemas import KnowledgeDocOut, KnowledgeFeedbackIn, KnowledgeUploadIn, RagQueryIn
 from .auth import require_role
 
 router = APIRouter()
 
 
-@router.post("/knowledge/upload", response_model=KnowledgeDocOut, status_code=201)
-def upload_doc(body: KnowledgeUploadIn, db: Session = Depends(get_session),
-               user: dict = Depends(require_role("knowledge", "w"))):
-    from knowledge.chunking import DOC_TYPES, split_document_structured
-    from knowledge.embeddings import TfidfEmbedder, create_embedder
-    from knowledge.chunking import tokenize
+def ingest_text(db: Session, project_id: int, doc_type: str, name: str, content: str) -> KnowledgeDoc:
+    """把纯文本内容分片并入库（父块全文 + 子块向量索引）。
 
-    if body.doc_type not in DOC_TYPES:
-        raise HTTPException(422, f"doc_type 必须是 {list(DOC_TYPES)}")
-    doc = KnowledgeDoc(project_id=body.project_id, doc_type=body.doc_type, name=body.name, status="processing")
+    供字符串上传与 PDF/Word 文件抽取后复用同一入库链路。
+    content 应为已抽取/解码的纯文本；调用方负责校验非空与 doc_type 合法性。
+    """
+    from knowledge.chunking import split_document_structured, tokenize
+    from knowledge.embeddings import TfidfEmbedder, create_embedder
+    from knowledge.vectorstore import create_vectorstore
+
+    doc = KnowledgeDoc(project_id=project_id, doc_type=doc_type, name=name, status="processing")
     db.add(doc)
     db.flush()
 
     # P1：父子拆分 —— 父块存全文（is_parent=True，不建向量），子块建向量并指向父块
-    parents = split_document_structured(body.content, body.doc_type)
+    parents = split_document_structured(content, doc_type)
     child_texts = [c["content"] for p in parents for c in p["children"]]
     embedder = create_embedder()
     if isinstance(embedder, TfidfEmbedder):
@@ -37,15 +38,11 @@ def upload_doc(body: KnowledgeUploadIn, db: Session = Depends(get_session),
         vectors = embedder.embed(child_texts)
 
     n_child = 0
-    store = None
-    if vectors:
-        from knowledge.vectorstore import create_vectorstore
-
-        store = create_vectorstore(db)
+    store = create_vectorstore(db) if vectors else None
     for pi, p in enumerate(parents):
         parent = KnowledgeChunk(doc_id=doc.id, seq=pi, content=p["parent_content"],
-                                vector=[], is_parent=True,
-                                source=f"{body.name}#父{pi + 1}", doc_type=body.doc_type)
+                               vector=[], is_parent=True,
+                               source=f"{name}#父{pi + 1}", doc_type=doc_type)
         db.add(parent)
         db.flush()
         for c in p["children"]:
@@ -53,16 +50,55 @@ def upload_doc(body: KnowledgeUploadIn, db: Session = Depends(get_session),
             n_child += 1
             child = KnowledgeChunk(doc_id=doc.id, seq=c["seq"], content=c["content"], vector=vec,
                                    parent_id=parent.id,
-                                   source=f"{body.name}#{c['seq'] + 1}", doc_type=body.doc_type)
+                                   source=f"{name}#{c['seq'] + 1}", doc_type=doc_type)
             db.add(child)
             if store is not None and store.name != "db":
                 db.flush()
-                store.upsert(child.id, vec, {"project_id": body.project_id, "doc_type": body.doc_type})
+                store.upsert(child.id, vec, {"project_id": project_id, "doc_type": doc_type})
     doc.status = "ready"
     doc.chunk_count = n_child
     db.commit()
     db.refresh(doc)
     return doc
+
+
+@router.post("/knowledge/upload", response_model=KnowledgeDocOut, status_code=201)
+def upload_doc(body: KnowledgeUploadIn, db: Session = Depends(get_session),
+               user: dict = Depends(require_role("knowledge", "w"))):
+    from knowledge.chunking import DOC_TYPES
+
+    if body.doc_type not in DOC_TYPES:
+        raise HTTPException(422, f"doc_type 必须是 {list(DOC_TYPES)}")
+    if not (body.content or "").strip():
+        raise HTTPException(422, "content 不能为空")
+    return ingest_text(db, body.project_id, body.doc_type, body.name, body.content)
+
+
+@router.post("/knowledge/upload-file", response_model=KnowledgeDocOut, status_code=201)
+async def upload_doc_file(
+    project_id: int = Form(...),
+    doc_type: str = Form(...),
+    name: str = Form(""),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_session),
+    user: dict = Depends(require_role("knowledge", "w")),
+):
+    """P1-1：上传 .md/.txt/.pdf/.docx 文件，抽取文本→分片→入库。
+
+    文件损坏/扫描件/空内容一律 422，不静默空入库。
+    """
+    from knowledge.chunking import DOC_TYPES
+    from knowledge.extract import DocumentExtractError, extract_text
+
+    if doc_type not in DOC_TYPES:
+        raise HTTPException(422, f"doc_type 必须是 {list(DOC_TYPES)}")
+    filename = name or file.filename or "upload"
+    data = await file.read()
+    try:
+        content = extract_text(filename, data)
+    except DocumentExtractError as e:
+        raise HTTPException(422, str(e))
+    return ingest_text(db, project_id, doc_type, filename, content)
 
 
 @router.get("/knowledge", response_model=list[KnowledgeDocOut])
@@ -98,6 +134,29 @@ def rag_generate(body: RagQueryIn, db: Session = Depends(get_session),
     llm = create_llm()
     return rag_generate(db, body.project_id, body.question, llm.chat_text,
                         doc_types=body.doc_types, top_k=body.top_k)
+
+
+@router.post("/knowledge/feedback", status_code=201)
+def submit_feedback(body: KnowledgeFeedbackIn, db: Session = Depends(get_session),
+                    user: dict = Depends(require_role("knowledge", "w"))):
+    """P1-4：检索结果点踩/点赞。vote=1 赞 / -1 踩。
+
+    retriever 在合并排序阶段据此对该 chunk 全局加权：负反馈降权、正反馈加权。
+    """
+    if body.vote not in (1, -1):
+        raise HTTPException(422, "vote 必须是 1（赞）或 -1（踩）")
+    if db.get(KnowledgeChunk, body.chunk_id) is None:
+        raise HTTPException(404, f"chunk_id={body.chunk_id} 不存在")
+    row = KnowledgeFeedback(
+        chunk_id=body.chunk_id,
+        query=(body.query or "")[:512],
+        user_id=(body.user_id or str(user.get("sub") or user.get("username") or ""))[:64],
+        vote=body.vote,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"id": row.id, "chunk_id": row.chunk_id, "vote": row.vote}
 
 
 @router.post("/knowledge/eval-recall")

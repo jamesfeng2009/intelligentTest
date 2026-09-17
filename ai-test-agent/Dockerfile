@@ -5,6 +5,8 @@ FROM python:3.12-slim
 WORKDIR /app
 
 # 先装依赖（利用镜像层缓存）
+# 注：requirements.txt 中的 python-docx / pdfminer.six 均为纯 Python 包，
+# 无需 apt 安装 libxml2/poppler 等系统级依赖，python:3.12-slim 即可运行 PDF/Word 抽取。
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 

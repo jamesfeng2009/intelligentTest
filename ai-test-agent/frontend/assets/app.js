@@ -39,6 +39,9 @@ const EXTRA_PAGES = {
   'entities':     { title: '业务实体血缘' },
   'review':       { title: '置信人工审核' },
   'heal':         { title: '自愈修订复核' },
+  'data-factory': { title: '数据工厂' },
+  'app-auto':     { title: 'APP 自动化(框架)' },
+  'system-config': { title: '系统配置中心' },
 };
 
 const App = {

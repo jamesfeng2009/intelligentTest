@@ -14,16 +14,59 @@ import re
 import unicodedata
 from typing import Any, Iterable
 
-# 同义词归一表：核心断言里等价的"期望"表述
+# 同义词归一表：核心断言里等价的"期望"表述（保守，仅收录无歧义等价词，避免放水）
 _SYNONYM_RULES = (
-    # 中文"预期"统一到 expected
-    (re.compile(r"预期"), " expected "),
-    # 独立的 expect（不含 expected）统一到 expected
-    (re.compile(r"\bexpect(?!ed)\b"), "expected"),
+    # 中文"预期/期望"统一到 expected
+    (re.compile(r"预期|期望"), " expected "),
+    # 独立的 expect / expects（不含 expected）统一到 expected
+    (re.compile(r"\bexpect(?:s)?(?!ed)\b"), " expected "),
+    # 测试断言语境下 "should X" == "expected X"（仅句首/独立 should）
+    (re.compile(r"\bshould\b"), " expected "),
 )
 
 # 分句/拆条用的分隔符：换行、中英文分号、项目符号
 _CLAUSE_SPLIT = re.compile(r"[\n；;]|[•·▪◦]|^\s*[-*]\s+", re.MULTILINE)
+
+# 动态后缀噪声：括号/方括号里的运行时标记（ts/timestamp/request-id/trace-id/uuid 等）
+# 例："expected status 201 (ts=2026-09-18T10:00:00Z)" → "expected status 201"
+_DYNAMIC_NOISE = re.compile(
+    r"[\(\[]\s*(?:"
+    r"ts|timestamp|time|at|when|"
+    r"request[-_]?id|x[-_]?request[-_]?id|request|req[-_]?id|req|"
+    r"trace[-_]?id|trace|span[-_]?id|span|correlation[-_]?id|"
+    r"uuid|run[-_]?id|run|seq|attempt|key|token"
+    r")\s*[:=][^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+# 独立的 ISO8601 时间戳 / epoch 毫秒 / 随机 hex id（运行时注入，非断言语义）
+_ISO_TS = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(?:\.\d+)?)?(?:z|[+-]\d{2}:?\d{2})?\b",
+    re.IGNORECASE,
+)
+_EPOCH_MS = re.compile(r"\b\d{13}\b")
+_RUN_HEX = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+
+
+def _strip_dynamic_noise(t: str) -> str:
+    """去掉运行时动态后缀（时间戳/请求ID/run id）——这些不是核心断言语义。"""
+    t = _DYNAMIC_NOISE.sub(" ", t)
+    t = _ISO_TS.sub(" ", t)
+    t = _EPOCH_MS.sub(" ", t)
+    t = _RUN_HEX.sub(" ", t)
+    return t
+
+
+def _normalize_numbers(t: str) -> str:
+    """数值归一：8.0 / 8.00 / 8.0s → 8 / 8 / 8s（整数语义不变）；8.50 → 8.5。
+
+    理由：两次生成可能写成 "timeout 5" 与 "timeout 5.0"，核心断言值相同，
+    仅浮点渲染差异。不做单位换算、不做大小比较，避免改变断言语义。
+    """
+    # 整数浮点渲染：5.0 / 8.00 / 5.0s -> 5 / 8 / 5s（小数位全是 0）
+    t = re.sub(r"\b(\d+)\.0+(?=\D|$)", r"\1", t)
+    # 非整数去尾随 0：8.50 -> 8.5
+    t = re.sub(r"\b(\d+\.\d*[1-9])0+(?=\D|$)", r"\1", t)
+    return t
 
 # 已规范化的路径参数段：{id}、{orderId} 等
 _PARAM_PLACEHOLDER = re.compile(r"^\{.+\}$")
@@ -47,10 +90,17 @@ def _norm_text(s: str) -> str:
 
 
 def normalize_assertion(s: str) -> str:
-    """核心断言规范化：小写、去空白、同义词归一（expected==expect==预期）。"""
+    """核心断言规范化：小写、去空白、同义词归一（expected==expect==should==预期）、
+    数值归一（8.0→8）、去运行时动态后缀（时间戳/请求ID）。
+
+    口径立场：对齐"核心断言语义"而非放水——只消除同一语义的渲染差异
+    （大小写/空白/同义词/浮点渲染/运行时噪声），不做大小比较、不删断言值。
+    """
     t = _norm_text(str(s))
+    t = _strip_dynamic_noise(t)
     for pat, repl in _SYNONYM_RULES:
         t = pat.sub(repl, t)
+    t = _normalize_numbers(t)
     t = " ".join(t.split())
     return t.strip(" .。，,")
 

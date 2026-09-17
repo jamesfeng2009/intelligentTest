@@ -411,12 +411,22 @@ _VAR_RE = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
 
 
 def apply_vars(obj: Any, variables: dict[str, Any]) -> Any:
-    """递归把 obj 里字符串中的 {{var}} 替换为 variables 中的值。"""
+    """递归把 obj 里字符串中的 {{var}} 与 ${func()} 引用替换为实际值。
+
+    - {{var}} / ${var}：变量池优先；
+    - ${func(args)}：调用数据工厂函数；解析失败抛 DataFactoryError（不静默吞）。
+    """
     if isinstance(obj, str):
         def _sub(m: re.Match) -> str:
             key = m.group(1)
             return str(variables.get(key, m.group(0)))
-        return _VAR_RE.sub(_sub, obj)
+        rendered = _VAR_RE.sub(_sub, obj)
+        # ${func()} 数据工厂引用（延迟 import，避免加载期循环）
+        try:
+            from .data_factory import resolve_refs
+        except Exception:  # noqa: BLE001
+            return rendered
+        return resolve_refs(rendered, variables)
     if isinstance(obj, list):
         return [apply_vars(x, variables) for x in obj]
     if isinstance(obj, dict):
