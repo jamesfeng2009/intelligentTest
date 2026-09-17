@@ -27,6 +27,7 @@ body { font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif; bac
 .menu-item { display:block; padding:11px 20px; color:#94a3b8; text-decoration:none; font-size:14px; border-left:3px solid transparent; }
 .menu-item:hover { color:#fff; background:#1e293b; }
 .menu-item.active { color:#5eead4; border-left-color:#14b8a6; background:#1e293b; }
+.menu-group { padding:14px 20px 4px; font-size:11px; color:#64748b; letter-spacing:.08em; text-transform:uppercase; }
 .sidebar-foot { padding:14px 20px; border-top:1px solid #1e293b; font-size:12px; }
 #me-box { color:#94a3b8; margin-bottom:8px; }
 .main { flex:1; margin-left:220px; display:flex; flex-direction:column; min-height:100vh; }

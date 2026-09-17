@@ -22,6 +22,21 @@ const LLM_PROVIDERS = {
   custom:     { label: '自定义（OpenAI 兼容）', base_url: '', models: [] },
 };
 
+/* 三期自动化资产扩展页：每个 key 对应 /assets/pages/<key>.js，运行时按需加载并注册到 window.PAGES。
+   新增页面只需在 pages/ 下新建一个 JS 并在 index.html 加一个菜单锚点，无需改本文件路由。 */
+const EXTRA_PAGES = {
+  'ui-elements':  { title: 'UI 元素库' },
+  'ui-cases':     { title: 'UI 用例编排' },
+  'ui-suite':     { title: 'UI 套件' },
+  'api-endpoints':{ title: '接口库' },
+  'api-cases':    { title: 'API 用例' },
+  'api-env':      { title: '环境与变量' },
+  'runs':         { title: '运行报告' },
+  'schedules':    { title: '定时任务' },
+  'notify':       { title: '通知中心' },
+  'explorer':     { title: '探索调试台' },
+};
+
 const App = {
   token: localStorage.getItem('at_token') || '',
   user: null,
@@ -30,7 +45,9 @@ const App = {
     const headers = { 'Content-Type': 'application/json' };
     if (this.token) headers['Authorization'] = 'Bearer ' + this.token;
     const resp = await fetch(API_BASE + path, { ...opts, headers });
-    if (resp.status === 401) { this.logout(); throw new Error('未登录'); }
+    // 登录接口自身的 401 是"用户名或密码错误"，不能当成 token 过期去 logout，
+    // 否则会吞掉后端真实错误信息，用户只看到"未登录"以为点了没反应
+    if (resp.status === 401 && path !== '/api/auth/login') { this.logout(); throw new Error('未登录'); }
     if (resp.status === 204) return null;
     const text = await resp.text();
     if (!resp.ok) { let msg = text; try { msg = JSON.parse(text).detail || text; } catch (e) {} throw new Error(msg); }
@@ -152,6 +169,8 @@ const App = {
     const hash = location.hash.replace(/^#/, '') || '/dashboard';
     const parts = hash.split('/').filter(Boolean);
     const page = parts[0] || 'dashboard';
+    // 三期扩展页：动态加载 pages/<page>.js 并路由，命中即返回，不走内置路由表
+    if (EXTRA_PAGES[page]) { this._renderExtended(page, parts); return; }
     const menuMap = { dashboard:'dashboard', projects:'projects', repos:'repos', tasks: parts[1]==='new'?'tasks/new':'tasks', task:'tasks', reports: parts[1]==='new'?'reports':'reports', cases:'cases', agents:'agents', knowledge:'knowledge', ci:'ci', system:'system' };
     const key = menuMap[page] || 'dashboard';
     document.querySelectorAll('.menu-item').forEach(a => a.classList.toggle('active', a.dataset.k === key));
@@ -174,6 +193,28 @@ const App = {
     };
     const fn = R[parts[1] === 'new' && page === 'tasks' ? 'tasks' : (page === 'task' || (page === 'tasks' && parts[1] && parts[1] !== 'new') ? 'task' : page)];
     (fn || R.dashboard)(content);
+  },
+
+  /* ============ 三期扩展页运行时加载 ============ */
+  _pageJSLoaded: {},
+  async _renderExtended(page, parts) {
+    document.querySelectorAll('.menu-item').forEach(a => a.classList.toggle('active', a.dataset.k === page));
+    document.getElementById('page-title').textContent = (EXTRA_PAGES[page] && EXTRA_PAGES[page].title) || page;
+    const content = document.getElementById('content');
+    if (!this._pageJSLoaded[page]) {
+      this._pageJSLoaded[page] = true;
+      await new Promise(res => {
+        const s = document.createElement('script');
+        s.src = '/assets/pages/' + page + '.js';
+        s.onload = s.onerror = res;
+        document.head.appendChild(s);
+      });
+    }
+    if (window.PAGES && typeof window.PAGES[page] === 'function') {
+      window.PAGES[page](parts, content);
+    } else {
+      content.innerHTML = '<div class="empty" style="padding:40px;text-align:center;color:#888">页面「' + page + '」脚本未就绪</div>';
+    }
   },
 
   /* ============ 工作台 ============ */

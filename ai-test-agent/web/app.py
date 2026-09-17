@@ -14,7 +14,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .db import get_session, init_db
-from .routers import auth, cases, ci, evals, knowledge, projects, tasks
+from .routers import auth  # 登录/鉴权函数直连；其余业务路由由下方自动发现挂载
 from .storage import create_storage
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
@@ -63,13 +63,26 @@ def me(user: dict = Depends(auth.get_current_user)):
     return user
 
 
-# 业务路由
-app.include_router(projects.router, prefix="/api", tags=["项目/仓库/Agent/系统"])
-app.include_router(tasks.router, prefix="/api", tags=["任务/报告"])
-app.include_router(cases.router, prefix="/api", tags=["用例库"])
-app.include_router(knowledge.router, prefix="/api", tags=["知识库 RAG"])
-app.include_router(evals.router, prefix="/api", tags=["评估体系"])
-app.include_router(ci.router, prefix="/api", tags=["CI/CD"])
+# 业务路由（自动发现：web/routers/ 下任何定义了 `router = APIRouter()` 的模块自动挂载到 /api）
+# 新增功能只需在 routers/ 下新建一个文件并定义 router，无需改动本文件，避免多人并行合并冲突。
+# auth 模块只提供登录/鉴权函数（无 router），显式跳过。
+import importlib
+import pkgutil
+
+from . import routers as _routers_pkg
+
+for _mi in pkgutil.iter_modules(_routers_pkg.__path__):
+    _modname = _mi.name
+    if _modname.startswith("_") or _modname == "auth":
+        continue
+    try:
+        _mod = importlib.import_module(f".routers.{_modname}", __package__)
+        if hasattr(_mod, "router"):
+            app.include_router(_mod.router, prefix="/api")
+    except Exception as _e:  # noqa: BLE001 单个新路由加载失败不阻断平台启动
+        import logging
+
+        logging.getLogger("uvicorn.error").warning("router load failed: %s: %s", _modname, _e)
 
 
 # 产物存储访问

@@ -1,0 +1,948 @@
+"""API 自动化内核 —— 纯函数执行引擎（不直接碰 DB，由 router 传参）。
+
+能力：
+- safe_eval：ast 白名单表达式求值（禁止 import/eval/exec/属性访问/危险内建）
+- run_sandbox_script：受限 Python 子集前后置脚本（log / set_variable）
+- 最小 JSONPath（标准库实现，无第三方依赖）
+- {{var}} 变量注入（URL/query/header/body）
+- 5 类提取器：body / header / cookie / status_code / response_time（默认值兜底不中断）
+- 9 断言目标 × 12 比较器（失败专属错误模板）
+- IF / LOOP / WAIT 流程控制
+- run_case：执行 steps，返回结构化证据
+- 多格式导入解析器：Postman Collection v2.1 / cURL / HAR
+"""
+from __future__ import annotations
+
+import ast
+import json
+import re
+import time
+from typing import Any, Callable
+
+# ----------------------------- safe_eval 白名单 -----------------------------
+
+# 允许的表达式 AST 节点
+_ALLOWED_EXPR_NODES: set[type] = {
+    ast.Expression, ast.Name, ast.Constant, ast.Load,
+    ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare,
+    ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.Pow,
+    ast.USub, ast.UAdd, ast.Not,
+    ast.And, ast.Or,
+    ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Is, ast.IsNot, ast.In, ast.NotIn,
+    ast.Call, ast.keyword, ast.Subscript, ast.Index, ast.Slice,
+    ast.List, ast.Tuple, ast.Dict, ast.Set,
+    ast.IfExp, ast.comprehension, ast.ListComp, ast.GeneratorExp,
+}
+
+# 白名单内建函数（纯函数、无副作用）
+_WHITELIST_FUNCS: dict[str, Callable] = {
+    "len": len, "str": str, "int": int, "float": float, "bool": bool,
+    "abs": abs, "min": min, "max": max, "sum": sum, "sorted": sorted,
+    "list": list, "dict": dict, "set": set, "tuple": tuple, "range": range,
+    "type": type, "round": round, "enumerate": enumerate, "zip": zip,
+}
+
+# 禁止出现的名字（防止绕过）
+_FORBIDDEN_NAMES = {
+    "eval", "exec", "compile", "open", "input", "__import__",
+    "globals", "locals", "vars", "dir", "getattr", "setattr", "delattr",
+}
+
+
+class SandboxError(Exception):
+    """沙箱安全限制或运行错误。"""
+
+
+def _check_allowed(node: ast.AST) -> None:
+    """递归校验 AST，拒绝一切非白名单节点（尤其 Attribute / Import）。"""
+    for child in ast.walk(node):
+        if type(child) not in _ALLOWED_EXPR_NODES:
+            raise SandboxError(f"不允许的语法节点: {type(child).__name__}")
+        if isinstance(child, ast.Name):
+            if child.id in _FORBIDDEN_NAMES:
+                raise SandboxError(f"禁止使用标识符: {child.id}")
+        if isinstance(child, ast.Attribute):
+            raise SandboxError("禁止属性访问（防止访问危险对象）")
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+            if child.func.id not in _WHITELIST_FUNCS:
+                raise SandboxError(f"禁止调用函数: {child.func.id}")
+
+
+def safe_eval(expr: str, context: dict | None = None) -> Any:
+    """安全求值表达式。仅允许白名单运算 / 比较 / 白名单函数。"""
+    if expr is None or str(expr).strip() == "":
+        return None
+    try:
+        tree = ast.parse(str(expr), mode="eval")
+    except SyntaxError as e:
+        raise SandboxError(f"表达式语法错误: {e}") from e
+    _check_allowed(tree)
+    env = dict(_WHITELIST_FUNCS)
+    env.update(context or {})
+    # 用受限 globals 执行（无 __builtins__）
+    return eval(compile(tree, "<safe_eval>", "eval"), {"__builtins__": {}}, env)  # noqa: S307
+
+
+# ----------------------------- 受限脚本沙箱 -----------------------------
+
+_ALLOWED_STMT_NODES: set[type] = {
+    ast.Module, ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign,
+    ast.If, ast.For, ast.While, ast.Pass, ast.Break, ast.Continue,
+    ast.Import, ast.ImportFrom,  # 仅用于检测后拒绝
+}
+
+
+# 脚本语句级允许节点（表达式节点复用 _ALLOWED_EXPR_NODES）
+_ALLOWED_STMT_NODES: set[type] = {
+    ast.Module, ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign,
+    ast.If, ast.For, ast.While, ast.Pass, ast.Break, ast.Continue,
+    ast.Store, ast.Load,
+}
+_SCRIPT_EXTRA_FUNCS = {"log", "set_variable", "print"}
+
+
+def _check_statements(tree: ast.AST) -> None:
+    """单次遍历：拒绝危险节点 / 危险调用 / 危险标识符，其余白名单放行。"""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise SandboxError("禁止 import 语句")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            raise SandboxError("禁止定义函数/类")
+        if isinstance(node, ast.Attribute):
+            raise SandboxError("禁止属性访问（防止访问危险对象）")
+        if isinstance(node, ast.Name) and node.id in _FORBIDDEN_NAMES:
+            raise SandboxError(f"禁止使用标识符: {node.id}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id not in _WHITELIST_FUNCS and node.func.id not in _SCRIPT_EXTRA_FUNCS:
+                raise SandboxError(f"禁止调用函数: {node.func.id}")
+        # 语句/表达式节点白名单（拒绝 ast.walk 中未预期的任意节点，如 Subscript 之外的下标等）
+        if not isinstance(node, tuple(_ALLOWED_EXPR_NODES)) and not isinstance(node, tuple(_ALLOWED_STMT_NODES)):
+            raise SandboxError(f"不允许的语法节点: {type(node).__name__}")
+
+
+def run_sandbox_script(src: str, ctx: dict | None = None) -> dict:
+    """执行受限 Python 脚本子集。
+
+    ctx 为变量字典（会被原地修改）。提供 log(msg) / set_variable(k, v)。
+    返回 {"logs": [...], "variables": {...}}。
+    """
+    result = {"logs": [], "variables": {}}
+    if not src or not str(src).strip():
+        return result
+    ctx = ctx if ctx is not None else {}
+
+    def log(msg: Any) -> None:
+        result["logs"].append(str(msg))
+
+    def set_variable(key: str, value: Any) -> None:
+        ctx[str(key)] = value
+        result["variables"][str(key)] = value
+
+    try:
+        tree = ast.parse(str(src), mode="exec")
+    except SyntaxError as e:
+        raise SandboxError(f"脚本语法错误: {e}") from e
+    _check_statements(tree)
+
+    env = dict(_WHITELIST_FUNCS)
+    env.update({
+        "log": log, "set_variable": set_variable,
+        "print": log,
+        "True": True, "False": False, "None": None,
+    })
+    # ctx 变量作为局部/全局可见
+    glb = {"__builtins__": {}}
+    glb.update(env)
+    glb.update(ctx)
+    try:
+        exec(compile(tree, "<sandbox>", "exec"), glb, ctx)  # noqa: S102
+    except SandboxError:
+        raise
+    except Exception as e:  # 运行期错误（如除零、KeyError）向上抛
+        raise SandboxError(f"脚本运行错误: {e}") from e
+    return result
+
+
+# ----------------------------- 最小 JSONPath -----------------------------
+
+def _resolve_index(token: str) -> Any:
+    try:
+        return int(token)
+    except ValueError:
+        return token
+
+
+def json_path_get(data: Any, path: str) -> list[Any]:
+    """最小 JSONPath：支持 $.a.b、$.a[0].b、$['a']、$.a.*。返回匹配值列表。"""
+    if path is None:
+        return [data]
+    p = str(path).strip()
+    # 去掉前缀 $ 或 $.
+    p = re.sub(r"^\$\.?", "", p)
+    # 切分：同时处理 .key 和 [token]
+    tokens = re.findall(r"([^.\[\]]+)|\[([^[\]]+)\]", p)
+    steps: list[str] = []
+    for a, b in tokens:
+        tok = a or b
+        tok = tok.strip().strip("'\"")
+        steps.append(tok)
+
+    cur = [data]
+    for step in steps:
+        nxt: list[Any] = []
+        if step == "*":
+            for item in cur:
+                if isinstance(item, list):
+                    nxt.extend(item)
+                elif isinstance(item, dict):
+                    nxt.extend(item.values())
+            cur = nxt
+            continue
+        idx = _resolve_index(step)
+        for item in cur:
+            try:
+                if isinstance(item, list) and isinstance(idx, int):
+                    nxt.append(item[idx])
+                elif isinstance(item, dict) and idx in item:
+                    nxt.append(item[idx])
+                elif isinstance(item, dict) and step in item:
+                    nxt.append(item[step])
+            except (IndexError, KeyError, TypeError):
+                continue
+        cur = nxt
+    return cur
+
+
+def json_path_first(data: Any, path: str, default: Any = None) -> Any:
+    vals = json_path_get(data, path)
+    return vals[0] if vals else default
+
+
+# ----------------------------- 变量注入 -----------------------------
+
+_VAR_RE = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
+
+
+def render_value(obj: Any, context: dict) -> Any:
+    """递归渲染字符串中的 {{var}}。dict / list 递归，str 替换，其余原样。"""
+    if isinstance(obj, str):
+        def _sub(m: re.Match) -> str:
+            name = m.group(1)
+            if name in context:
+                v = context[name]
+                return json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+            return m.group(0)  # 找不到则保留原样
+        return _VAR_RE.sub(_sub, obj)
+    if isinstance(obj, dict):
+        return {k: render_value(v, context) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [render_value(v, context) for v in obj]
+    return obj
+
+
+def merge_variables(*layers: dict | None) -> dict:
+    """按优先级合并变量层（后者覆盖前者）。"""
+    out: dict = {}
+    for layer in layers:
+        if layer:
+            out.update(layer)
+    return out
+
+
+# ----------------------------- 提取器 -----------------------------
+
+def _parse_set_cookies(headers: dict) -> dict:
+    """从响应头解析 cookie 字典（兼容多个 Set-Cookie）。"""
+    cookies: dict[str, str] = {}
+    for k, v in (headers or {}).items():
+        if k.lower() == "set-cookie":
+            # 可能多条拼接，简单按逗号切分再按 ; 切分
+            for block in re.split(r",\s*", str(v)):
+                if "=" in block:
+                    pair = block.split(";", 1)[0]
+                    if "=" in pair:
+                        ck, cv = pair.split("=", 1)
+                        cookies[ck.strip()] = cv.strip()
+    return cookies
+
+
+def apply_extractors(response_ctx: dict, extractors: list[dict], runtime: dict) -> list[dict]:
+    """从响应上下文提取变量写入 runtime。返回提取记录列表。
+
+    response_ctx: {status_code, response_time, headers(dict), json(any), text(str)}
+    extractor: {name, from: body|header|cookie|status_code|response_time, path, default}
+    提取不到时：有 default 写 default；否则置空字符串且不报错中断。
+    """
+    records: list[dict] = []
+    for ext in extractors or []:
+        name = ext.get("name") or ext.get("key") or ""
+        src = ext.get("from") or ext.get("source") or "body"
+        path = ext.get("path", "")
+        default = ext.get("default", "")
+        value: Any = None
+        found = True
+        try:
+            if src == "body":
+                value = json_path_first(response_ctx.get("json"), path, None)
+                found = value is not None or (path and json_path_get(response_ctx.get("json"), path))
+            elif src == "header":
+                # 大小写不敏感查找
+                headers = response_ctx.get("headers") or {}
+                lk = {k.lower(): v for k, v in headers.items()}
+                value = lk.get(str(path).lower())
+                found = value is not None
+            elif src == "cookie":
+                cookies = _parse_set_cookies(response_ctx.get("headers") or {})
+                value = cookies.get(str(path))
+                found = value is not None
+            elif src == "status_code":
+                value = response_ctx.get("status_code")
+                found = value is not None
+            elif src == "response_time":
+                value = response_ctx.get("response_time")
+                found = value is not None
+        except Exception:
+            found = False
+            value = None
+
+        if not found:
+            value = default
+            records.append({"name": name, "from": src, "value": value, "used_default": True})
+        else:
+            records.append({"name": name, "from": src, "value": value, "used_default": False})
+        if name:
+            runtime[name] = value
+    return records
+
+
+# ----------------------------- 断言（9 目标 × 12 比较器） -----------------------------
+
+_TYPE_MAP = {
+    "str": str, "string": str, "int": int, "integer": int,
+    "float": (int, float), "number": (int, float), "bool": bool,
+    "boolean": bool, "list": list, "array": list, "dict": dict, "object": dict,
+    "null": type(None),
+}
+
+
+def _actual_for_target(target: str, path: str, resp: dict) -> Any:
+    target = (target or "").lower()
+    if target == "status_code":
+        return resp.get("status_code")
+    if target == "response_time":
+        return resp.get("response_time")
+    if target in ("body_json", "jsonpath_equals", "body_json_equals"):
+        return json_path_first(resp.get("json"), path, None)
+    if target == "jsonpath_null":
+        return json_path_first(resp.get("json"), path, None)
+    if target in ("header", "header_exists"):
+        headers = resp.get("headers") or {}
+        lk = {k.lower(): v for k, v in headers.items()}
+        return lk.get(str(path).lower())
+    if target in ("body_text", "body_contains"):
+        return resp.get("text") or ""
+    if target == "body_length":
+        return len(resp.get("text") or "")
+    if target == "response_schema":
+        return resp.get("json")
+    return None
+
+
+def _coerce_number(v: Any) -> float | None:
+    if isinstance(v, bool):
+        return float(v)
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def check_comparator(actual: Any, comparator: str, expected: Any) -> bool:
+    """12 比较器。返回是否通过。"""
+    comparator = (comparator or "equals").lower()
+    try:
+        if comparator == "equals":
+            return actual == expected
+        if comparator == "not_equals":
+            return actual != expected
+        if comparator == "exists":
+            return actual is not None
+        if comparator == "not_exists":
+            return actual is None
+        if comparator == "contains":
+            return expected in (actual if isinstance(actual, (str, list, dict)) else str(actual))
+        if comparator == "not_contains":
+            return expected not in (actual if isinstance(actual, (str, list, dict)) else str(actual))
+        if comparator == "regex":
+            return re.search(str(expected), str(actual or "")) is not None
+        if comparator in ("gt", "gte", "lt", "lte"):
+            a, b = _coerce_number(actual), _coerce_number(expected)
+            if a is None or b is None:
+                return False
+            return {"gt": a > b, "gte": a >= b, "lt": a < b, "lte": a <= b}[comparator]
+        if comparator == "type_check":
+            want = _TYPE_MAP.get(str(expected).lower())
+            if want is None:
+                return False
+            if str(expected).lower() == "null":
+                return actual is None
+            return isinstance(actual, want) and not (str(expected).lower() in ("bool",) and isinstance(actual, int))
+    except Exception:
+        return False
+    return False
+
+
+def _check_schema(actual: Any, expected: Any) -> bool:
+    """宽松 response_schema 校验：expected 为 {key: type_name}，支持一层嵌套。"""
+    if not isinstance(expected, dict):
+        return True
+    if not isinstance(actual, dict):
+        return False
+    for k, vtype in expected.items():
+        if k not in actual:
+            return False
+        if isinstance(vtype, dict):
+            if not _check_schema(actual[k], vtype):
+                return False
+        else:
+            want = _TYPE_MAP.get(str(vtype).lower())
+            if want and not isinstance(actual[k], want):
+                return False
+    return True
+
+
+def run_assertions(resp: dict, assertions: list[dict]) -> list[dict]:
+    """执行断言，返回每条 {target, comparator, expected, actual, passed, message}。"""
+    results: list[dict] = []
+    for ass in assertions or []:
+        target = ass.get("target") or ass.get("name") or "status_code"
+        comparator = ass.get("comparator") or "equals"
+        expected = ass.get("expected")
+        path = ass.get("path", "")
+
+        if target == "response_schema":
+            ok = _check_schema(resp.get("json"), expected)
+            actual = "<schema>"
+        elif target == "jsonpath_null":
+            actual = _actual_for_target(target, path, resp)
+            ok = actual is None
+        else:
+            actual = _actual_for_target(target, path, resp)
+            ok = check_comparator(actual, comparator, expected)
+
+        if ok:
+            msg = f"[{target}] 断言通过"
+        else:
+            msg = _fail_message(target, comparator, expected, actual, path)
+        results.append({
+            "target": target, "comparator": comparator, "expected": expected,
+            "actual": actual, "passed": ok, "message": msg, "path": path,
+        })
+    return results
+
+
+def _fail_message(target: str, comparator: str, expected: Any, actual: Any, path: str) -> str:
+    """断言失败专属错误模板。"""
+    ta = (target or "").lower()
+    exp = json.dumps(expected, ensure_ascii=False) if isinstance(expected, (dict, list)) else expected
+    act = json.dumps(actual, ensure_ascii=False) if isinstance(actual, (dict, list)) else actual
+    if ta == "status_code":
+        return f"状态码断言失败：期望 {expected}，实际 {actual}"
+    if ta == "response_time":
+        return f"响应耗时断言失败：期望{_cmp_word(comparator)} {expected}ms，实际 {actual}ms"
+    if ta in ("body_json", "jsonpath_equals", "body_json_equals"):
+        return f"Body 断言失败（JSONPath {path}）：期望 {exp}，实际 {act}"
+    if ta == "jsonpath_null":
+        return f"JSONPath {path} 应为 null，实际 {act}"
+    if ta in ("header", "header_exists"):
+        return f"Header 断言失败（{path}）：期望{_cmp_word(comparator)} {exp}，实际 {act}"
+    if ta in ("body_text", "body_contains"):
+        return f"Body 文本断言失败：期望{_cmp_word(comparator)} {exp}，实际 {act}"
+    if ta == "body_length":
+        return f"Body 长度断言失败：期望{_cmp_word(comparator)} {exp}，实际 {act}"
+    if ta == "response_schema":
+        return f"响应结构断言失败：期望符合 {exp}，实际 {act}"
+    return f"断言失败：target={target} {comparator} expected={exp} actual={act}"
+
+
+def _cmp_word(comparator: str) -> str:
+    return {
+        "equals": "等于", "not_equals": "不等于", "contains": "包含", "not_contains": "不包含",
+        "gt": ">", "gte": ">=", "lt": "<", "lte": "<=", "regex": "匹配正则",
+        "exists": "存在", "not_exists": "不存在", "type_check": "类型为",
+    }.get(comparator, comparator)
+
+
+# ----------------------------- HTTP 请求构建 / 发送 -----------------------------
+
+def build_request(endpoint: dict, context: dict, env: dict | None = None) -> dict:
+    """根据端点定义 + 环境 + 变量，构建渲染后的请求。"""
+    env = env or {}
+    base_url = render_value(endpoint.get("base_url") or env.get("base_url") or "", context)
+    path = render_value(endpoint.get("path") or "", context)
+    url = f"{base_url.rstrip('/')}/{path.lstrip('/')}" if base_url and path else (path or base_url)
+
+    headers = dict(env.get("headers") or {})
+    headers.update(endpoint.get("headers") or {})
+    headers = render_value(headers, context)
+
+    # params：可能是 list[{name,value}] 或 dict
+    params_raw = endpoint.get("params") or {}
+    params: dict = {}
+    if isinstance(params_raw, list):
+        for p in params_raw:
+            if isinstance(p, dict) and p.get("name") is not None:
+                params[str(p["name"])] = render_value(p.get("value", ""), context)
+    elif isinstance(params_raw, dict):
+        params = render_value(params_raw, context)
+
+    body = endpoint.get("body")
+    body = render_value(body, context) if body else None
+    method = (endpoint.get("method") or "GET").upper()
+    return {
+        "method": method, "url": url, "headers": headers,
+        "params": params, "body": body,
+    }
+
+
+def default_sender(req: dict, timeout: int = 15) -> dict:
+    """真实 HTTP 发送（requests）。可被测试 monkeypatch 替换。"""
+    import requests  # 延迟导入
+
+    kwargs: dict[str, Any] = {"headers": req.get("headers"), "params": req.get("params"), "timeout": timeout}
+    if req.get("body") is not None and req["method"] not in ("GET", "HEAD"):
+        if isinstance(req["body"], (dict, list)):
+            kwargs["json"] = req["body"]
+        else:
+            kwargs["data"] = req["body"]
+    resp = requests.request(req["method"], req["url"], **kwargs)
+    text = resp.text
+    try:
+        js = resp.json()
+    except Exception:
+        js = None
+    return {
+        "status_code": resp.status_code,
+        "headers": dict(resp.headers),
+        "text": text,
+        "json": js,
+        "response_time": 0,  # 由调用方计时
+    }
+
+
+# ----------------------------- 流程控制执行 -----------------------------
+
+def _exec_request_node(node: dict, state: dict, endpoints_by_id: dict,
+                       sender: Callable, sleep_func: Callable) -> dict:
+    """执行一个 request 节点。"""
+    name = node.get("name") or "request"
+    t0 = time.time()
+    ctx = state["variables"]
+    ep_id = node.get("endpoint_id")
+    ep = None
+    if ep_id and int(ep_id) in endpoints_by_id:
+        ep = endpoints_by_id[int(ep_id)]
+    # 节点内联请求定义优先
+    inline = {k: v for k, v in node.items() if k in
+              ("method", "path", "base_url", "headers", "params", "body", "pre_script", "post_script",
+               "assertions", "extractors")}
+    ep_def = dict(ep or {})
+    ep_def.update(inline)
+
+    logs: list[str] = []
+    # 前置脚本
+    pre = node.get("pre_script") or ep_def.get("pre_script") or ""
+    if pre:
+        sr = run_sandbox_script(pre, ctx)
+        logs.extend(sr["logs"])
+        ctx.update(sr["variables"])
+
+    req = build_request(ep_def, ctx, state.get("env") or {})
+    step_rec: dict = {"name": name, "type": "request", "status": "running",
+                      "request": {"method": req["method"], "url": req["url"]}, "logs": logs}
+    try:
+        send_t0 = time.time()
+        resp = sender(req)
+        duration_ms = int((time.time() - send_t0) * 1000)
+        resp["response_time"] = resp.get("response_time") or duration_ms
+
+        # 提取变量
+        extractors = node.get("extractors") or ep_def.get("extractors") or []
+        ext_records = apply_extractors(resp, extractors, ctx)
+        step_rec["extracted"] = ext_records
+
+        # 断言
+        assertions = node.get("assertions") or ep_def.get("assertions") or []
+        ass_results = run_assertions(resp, assertions)
+        step_rec["assertions"] = ass_results
+        failed = [a for a in ass_results if not a["passed"]]
+
+        # 后置脚本
+        post = node.get("post_script") or ep_def.get("post_script") or ""
+        if post:
+            pr = run_sandbox_script(post, ctx)
+            logs.extend(pr["logs"])
+            ctx.update(pr["variables"])
+
+        step_rec["status_code"] = resp["status_code"]
+        step_rec["response_time"] = resp["response_time"]
+        if failed:
+            step_rec["status"] = "failed"
+            step_rec["error"] = "; ".join(a["message"] for a in failed)
+        else:
+            step_rec["status"] = "passed"
+    except Exception as e:  # 网络/发送错误
+        step_rec["status"] = "failed"
+        step_rec["error"] = f"请求执行异常: {e}"
+    step_rec["duration_ms"] = int((time.time() - t0) * 1000)
+    return step_rec
+
+
+def _exec_nodes(nodes: list, state: dict, endpoints_by_id: dict,
+                sender: Callable, sleep_func: Callable) -> list[dict]:
+    """递归执行节点数组，遇到失败默认中断（IF 的 then/else 同理）。"""
+    records: list[dict] = []
+    for node in nodes or []:
+        ntype = node.get("type") or "request"
+        if ntype == "request":
+            rec = _exec_request_node(node, state, endpoints_by_id, sender, sleep_func)
+            records.append(rec)
+            if rec["status"] == "failed":
+                state["failed"] += 1
+                state["aborted"] = True
+                break
+            state["passed"] += 1
+        elif ntype == "if":
+            cond = node.get("condition", "")
+            try:
+                ok = bool(safe_eval(cond, state["variables"]))
+            except SandboxError as e:
+                records.append({"name": node.get("name", "if"), "type": "if",
+                                "status": "failed", "error": f"条件表达式错误: {e}", "duration_ms": 0})
+                state["failed"] += 1
+                state["aborted"] = True
+                break
+            branch = node.get("then") if ok else node.get("else")
+            rec = {"name": node.get("name") or "if", "type": "if", "status": "passed",
+                   "condition": cond, "took_branch": "then" if ok else "else",
+                   "duration_ms": 0, "children": _exec_nodes(branch or [], state, endpoints_by_id, sender, sleep_func)}
+            records.append(rec)
+            if state["aborted"]:
+                break
+        elif ntype == "loop":
+            rec = _exec_loop(node, state, endpoints_by_id, sender, sleep_func)
+            records.append(rec)
+            if state["aborted"]:
+                break
+        elif ntype == "wait":
+            ms = node.get("ms") or node.get("duration_ms") or 0
+            try:
+                ms = int(safe_eval(str(ms), state["variables"]))
+            except SandboxError:
+                ms = int(ms)
+            sleep_func(min(max(ms, 0), 60000))
+            records.append({"name": node.get("name") or "wait", "type": "wait",
+                            "status": "passed", "ms": ms, "duration_ms": ms})
+        else:
+            records.append({"name": node.get("name") or ntype, "type": ntype,
+                            "status": "failed", "error": f"未知节点类型: {ntype}", "duration_ms": 0})
+            state["failed"] += 1
+            state["aborted"] = True
+            break
+    return records
+
+
+def _exec_loop(node: dict, state: dict, endpoints_by_id: dict,
+               sender: Callable, sleep_func: Callable) -> dict:
+    """LOOP：支持 count 次数 或 items 数组迭代（item_var 为每项变量名）。"""
+    name = node.get("name") or "loop"
+    ctx = state["variables"]
+    item_var = node.get("item_var") or "item"
+    children: list[dict] = []
+    iterations = 0
+
+    if node.get("items"):
+        items_expr = node.get("items")
+        try:
+            items = safe_eval(str(items_expr), ctx)
+        except SandboxError:
+            items = ctx.get(str(items_expr))
+        if items is None:
+            items = []
+        for it in items:
+            if state["aborted"]:
+                break
+            ctx[item_var] = it
+            children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func))
+            iterations += 1
+    else:
+        count_expr = node.get("count") or node.get("times") or 0
+        try:
+            count = int(safe_eval(str(count_expr), ctx))
+        except SandboxError:
+            count = int(count_expr) if str(count_expr).isdigit() else 0
+        count = min(max(count, 0), 1000)  # 安全阀
+        for i in range(count):
+            if state["aborted"]:
+                break
+            ctx[item_var] = i
+            children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func))
+            iterations += 1
+    return {"name": name, "type": "loop", "status": "failed" if state["aborted"] else "passed",
+            "iterations": iterations, "children": children, "duration_ms": 0}
+
+
+def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None = None,
+             variable_pool: dict | None = None, sender: Callable | None = None,
+             sleep_func: Callable | None = None) -> dict:
+    """执行一个 API 用例，返回结构化证据。
+
+    case: {steps, variables, pre_script, post_script, endpoint_id}
+    endpoints_by_id: {id: endpoint_dict}
+    env: {base_url, headers, variables}
+    variable_pool: {key: value} 全局/环境变量
+    sender: 可注入的 HTTP 发送器（测试用 mock）
+    """
+    sender = sender or default_sender
+    sleep_func = sleep_func or time.sleep
+    endpoints_by_id = endpoints_by_id or {}
+    env = env or {}
+
+    # 变量合并：变量池 < 环境 variables < 用例 variables（运行时提取覆盖）
+    ctx = merge_variables(variable_pool, env.get("variables"), case.get("variables"))
+    state = {"variables": ctx, "env": env, "passed": 0, "failed": 0, "aborted": False}
+
+    logs_all: list[str] = []
+    # 用例级前置脚本
+    if case.get("pre_script"):
+        sr = run_sandbox_script(case["pre_script"], ctx)
+        logs_all.extend(sr["logs"])
+        ctx.update(sr["variables"])
+
+    steps = case.get("steps") or []
+    # 没有 steps 但有 endpoint_id → 退化为单请求
+    if not steps and case.get("endpoint_id"):
+        steps = [{"type": "request", "name": case.get("name") or "request",
+                  "endpoint_id": case["endpoint_id"]}]
+
+    step_records = _exec_nodes(steps, state, endpoints_by_id, sender, sleep_func)
+    logs_all = _flatten_logs(step_records)
+
+    # 用例级后置脚本
+    if case.get("post_script"):
+        try:
+            pr = run_sandbox_script(case["post_script"], ctx)
+            logs_all = list(logs_all) + pr["logs"]
+            ctx.update(pr["variables"])
+        except SandboxError as e:
+            step_records.append({"name": "case_post_script", "type": "script",
+                                 "status": "failed", "error": str(e), "duration_ms": 0})
+
+    total = state["passed"] + state["failed"]
+    status = "passed" if state["failed"] == 0 and total > 0 else ("failed" if state["failed"] else "passed")
+    return {
+        "status": status,
+        "total": total, "passed": state["passed"], "failed": state["failed"],
+        "steps": step_records,
+        "logs": logs_all,
+        "variables": ctx,
+    }
+
+
+def _flatten_logs(records: list) -> list[str]:
+    out: list[str] = []
+    for r in records or []:
+        if isinstance(r, dict):
+            out.extend(r.get("logs") or [])
+            out.extend(_flatten_logs(r.get("children")))
+    return out
+
+
+# ----------------------------- 多格式导入解析器 -----------------------------
+
+def parse_postman(text: str) -> list[dict]:
+    """解析 Postman Collection v2.1 JSON → 端点列表（归一化到 ApiEndpoint 字段）。"""
+    data = json.loads(text)
+    items = data.get("item") or []
+    endpoints: list[dict] = []
+
+    def walk(items: list, folder: str = "") -> None:
+        for it in items:
+            if "item" in it:  # 文件夹
+                walk(it["item"], it.get("name") or folder)
+                continue
+            req = it.get("request") or {}
+            if isinstance(req, str):
+                continue
+            method = (req.get("method") or "GET").upper()
+            url_obj = req.get("url") or {}
+            if isinstance(url_obj, str):
+                raw_url = url_obj
+                path = url_obj
+            else:
+                raw_url = url_obj.get("raw") or ""
+                path = "/" + "/".join(url_obj.get("path") or [])
+            base_url = ""
+            # 从 raw 提取 origin
+            m = re.match(r"^(https?://[^/]+)", raw_url)
+            if m:
+                base_url = m.group(1)
+
+            headers = {}
+            for h in req.get("header") or []:
+                if isinstance(h, dict):
+                    headers[h.get("key", "")] = h.get("value", "")
+            body = None
+            raw_body = (req.get("body") or {}).get("raw")
+            if raw_body:
+                try:
+                    body = json.loads(raw_body)
+                except Exception:
+                    body = {"raw": raw_body}
+            params = []
+            if isinstance(url_obj, dict):
+                for q in url_obj.get("query") or []:
+                    if isinstance(q, dict):
+                        params.append({"name": q.get("key"), "value": q.get("value", "")})
+            endpoints.append({
+                "folder": folder, "name": it.get("name") or f"{method} {path}",
+                "method": method, "path": path, "base_url": base_url,
+                "headers": headers, "params": params, "body": body,
+                "description": it.get("request", {}).get("description", "") if isinstance(it.get("request"), dict) else "",
+            })
+
+    walk(items)
+    if not endpoints:
+        raise ValueError("Postman 集合中未解析到接口")
+    return endpoints
+
+
+_CURL_TOKEN_RE = re.compile(r"""
+    (?<![\\"'])(?:([^\\\s"']+)|"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')
+""", re.VERBOSE)
+
+
+def parse_curl(text: str) -> dict:
+    """解析单条 cURL 命令 → 端点字典。"""
+    s = text.strip()
+    # 去掉行尾续行
+    s = s.replace("\\\n", " ").replace("\\\r", " ")
+    if not s.lower().startswith("curl"):
+        raise ValueError("cURL 命令需以 curl 开头")
+
+    tokens: list[str] = []
+    for m in _CURL_TOKEN_RE.finditer(s):
+        tok = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3))
+        tokens.append(tok)
+
+    method = "GET"
+    url = ""
+    headers: dict = {}
+    data: str | None = None
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "curl":
+            i += 1
+            continue
+        if t in ("-X", "--request"):
+            i += 1
+            method = tokens[i].upper() if i < len(tokens) else method
+        elif t in ("-H", "--header"):
+            i += 1
+            hv = tokens[i] if i < len(tokens) else ""
+            if ":" in hv:
+                k, v = hv.split(":", 1)
+                headers[k.strip()] = v.strip()
+        elif t in ("-d", "--data", "--data-raw", "--data-binary"):
+            i += 1
+            data = tokens[i] if i < len(tokens) else data
+            if method == "GET":
+                method = "POST"
+        elif t in ("-u", "--user"):
+            i += 1
+            headers["Authorization"] = "Basic " + (tokens[i] if i < len(tokens) else "")
+        elif t.startswith("-"):
+            i += 1
+            if i < len(tokens) and not tokens[i].startswith("-"):
+                i += 1  # 吞掉选项值
+            continue
+        else:
+            url = t
+        i += 1
+
+    base_url = ""
+    path = url
+    m = re.match(r"^(https?://[^/]+)(/.*)?$", url)
+    if m:
+        base_url = m.group(1)
+        path = m.group(2) or "/"
+    body = None
+    if data:
+        try:
+            body = json.loads(data)
+        except Exception:
+            body = data
+    return {
+        "name": f"{method} {path}", "method": method, "path": path,
+        "base_url": base_url, "headers": headers, "params": [], "body": body,
+    }
+
+
+def parse_har(text: str) -> list[dict]:
+    """解析浏览器导出的 HAR 文件 → 端点列表。"""
+    data = json.loads(text)
+    entries = (data.get("log") or {}).get("entries") or []
+    endpoints: list[dict] = []
+    seen: set[str] = set()
+    for ent in entries:
+        req = ent.get("request") or {}
+        method = (req.get("method") or "GET").upper()
+        url = req.get("url") or ""
+        m = re.match(r"^(https?://[^/]+)(/[^?]*)?", url)
+        if not m:
+            continue
+        base_url = m.group(1)
+        path = m.group(2) or "/"
+        key = f"{method} {path}"
+        if key in seen:
+            continue
+        seen.add(key)
+        headers = {}
+        for h in req.get("headers") or []:
+            name = h.get("name", "")
+            if name.lower() not in ("cookie", "content-length", "accept", "referer", "user-agent"):
+                headers[name] = h.get("value", "")
+        params = []
+        for q in req.get("queryString") or []:
+            params.append({"name": q.get("name"), "value": q.get("value", "")})
+        body = None
+        post = req.get("postData") or {}
+        if post.get("text"):
+            try:
+                body = json.loads(post["text"])
+            except Exception:
+                body = post["text"]
+        endpoints.append({
+            "name": f"{method} {path}", "method": method, "path": path,
+            "base_url": base_url, "headers": headers, "params": params, "body": body,
+        })
+    if not endpoints:
+        raise ValueError("HAR 文件中未解析到接口")
+    return endpoints
+
+
+def parse_import(kind: str, text: str) -> list[dict]:
+    """统一入口：kind ∈ postman / curl / har。"""
+    kind = (kind or "").lower()
+    if kind == "postman":
+        return parse_postman(text)
+    if kind == "curl":
+        return [parse_curl(text)]
+    if kind == "har":
+        return parse_har(text)
+    raise ValueError(f"未知导入类型: {kind}（支持 postman/curl/har）")

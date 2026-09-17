@@ -29,7 +29,10 @@ try {
 } catch (e) { PlaywrightAgent = null; }
 
 const app = express();
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '4mb' }));
+
+// 结构化步骤执行器（UI 编排：Playwright 主引擎 + Selenium 第二引擎 + 模拟降级）
+const { runSteps } = require('./step_runner');
 
 function log(level, msg, extra) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), level, msg, ...(extra || {}) }));
@@ -154,6 +157,32 @@ app.post('/api/ui/run', async (req, res) => {
   result.mode = mode();
   log('info', 'ui_run_done', { task_id, status: result.status, duration_ms: result.duration_ms, mode: result.mode });
   res.json(result);
+});
+
+// ---------- UI 编排：结构化步骤执行（双引擎 + 统一证据） ----------
+// body: { task_id, base_url, steps:[...], engine: playwright|selenium, browser, timeout }
+app.post('/api/ui/run_steps', async (req, res) => {
+  const { task_id, base_url, steps, engine, browser, timeout } = req.body || {};
+  if (!Array.isArray(steps) || steps.length === 0) {
+    return res.status(400).json({ status: 'error', error: 'steps 必须是非空数组' });
+  }
+  log('info', 'ui_run_steps_start', { task_id, engine: engine || 'playwright', steps: steps.length });
+  try {
+    const result = await runSteps({
+      task_id: task_id || 'steps-run',
+      base_url: base_url || '',
+      steps,
+      engine: engine || 'playwright',
+      browser: browser || 'chromium',
+      timeout: timeout || 120000,
+    });
+    log('info', 'ui_run_steps_done', { task_id, status: result.status, engine: result.engine,
+      steps: (result.steps || []).length, duration_ms: result.duration_ms });
+    res.json(result);
+  } catch (e) {
+    log('error', 'ui_run_steps_fail', { task_id, error: String(e && e.message || e).slice(0, 300) });
+    res.status(500).json({ status: 'error', error: String(e && e.message || e).slice(0, 500) });
+  }
 });
 
 app.get('/api/health', (req, res) => {

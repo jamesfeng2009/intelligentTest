@@ -32,3 +32,7 @@ data/
 # 独立示例仓库（白盒 demo 自带 git 历史）
 ai-test-agent/examples/whitebox_demo/
 ai-test-agent/frontend/_backup/
+
+# UI 执行服务运行时证据（截图/视频，不入库）
+ai-test-agent/ui_service/.evidence/
+ai-test-agent/ui_service/.ui_runner_*.js
