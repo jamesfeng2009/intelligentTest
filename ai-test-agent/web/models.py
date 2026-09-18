@@ -691,3 +691,59 @@ class SystemSetting(Base):
     category: Mapped[str] = mapped_column(String(64), default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+# ---------------- 六期：UI 脚本 / 运行 / 存储态 ----------------
+class UiScript(Base):
+    __tablename__ = "ui_scripts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    language: Mapped[str] = mapped_column(String(16), default="python")  # python/javascript/typescript
+    framework: Mapped[str] = mapped_column(String(32), default="playwright")
+    start_url: Mapped[str] = mapped_column(String(512), default="")
+    raw_content: Mapped[str] = mapped_column(Text, default="")
+    normalized_content: Mapped[str] = mapped_column(Text, default="")
+    locator_count: Mapped[int] = mapped_column(Integer, default=0)
+    device_emulation: Mapped[str] = mapped_column(String(64), default="")
+    save_storage_state: Mapped[bool] = mapped_column(Boolean, default=False)
+    health_status: Mapped[str] = mapped_column(String(16), default="unknown")  # unknown/healthy/warn/risky
+    content_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_by: Mapped[str] = mapped_column(String(64), default="")
+    checkup: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class UiScriptRun(Base):
+    __tablename__ = "ui_script_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    script_id: Mapped[int] = mapped_column(Integer, index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    engine: Mapped[str] = mapped_column(String(32), default="playwright")
+    browser: Mapped[str] = mapped_column(String(32), default="chromium")
+    headless: Mapped[bool] = mapped_column(Boolean, default=True)
+    executor_type: Mapped[str] = mapped_column(String(16), default="local")  # local/k8s
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending/running/passed/failed/skipped/error
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    logs: Mapped[str] = mapped_column(Text, default="")
+    failed_line: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    artifacts: Mapped[dict] = mapped_column(JSON, default=dict)  # 截图/视频路径
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    trigger_type: Mapped[str] = mapped_column(String(16), default="manual")  # manual/schedule
+    trigger_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
+class UiStorageState(Base):
+    __tablename__ = "ui_storage_states"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(128))
+    filename: Mapped[str] = mapped_column(String(256), default="")
+    encrypted_content: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)

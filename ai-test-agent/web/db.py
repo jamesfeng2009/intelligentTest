@@ -247,7 +247,40 @@ def _migrate(engine) -> None:
                 ("enabled", "BOOLEAN DEFAULT 1"), ("updated_at", "DATETIME"),
             ],
         }
-        all_tables = {**phase4_tables, **phase5_tables}
+        # 六期 3 张全新表：同一幂等模式兜底（新库 create_all 完整建表，此处仅补存量缺列）。
+        phase6_tables = {
+            "ui_scripts": [
+                ("project_id", "INTEGER"), ("name", "VARCHAR(200)"),
+                ("language", "VARCHAR(16) DEFAULT 'python'"),
+                ("framework", "VARCHAR(32) DEFAULT 'playwright'"),
+                ("start_url", "VARCHAR(512) DEFAULT ''"), ("raw_content", "TEXT"),
+                ("normalized_content", "TEXT"), ("locator_count", "INTEGER DEFAULT 0"),
+                ("device_emulation", "VARCHAR(64) DEFAULT ''"),
+                ("save_storage_state", "BOOLEAN DEFAULT 0"),
+                ("health_status", "VARCHAR(16) DEFAULT 'unknown'"),
+                ("content_hash", "VARCHAR(64) DEFAULT ''"), ("version", "INTEGER DEFAULT 1"),
+                ("created_by", "VARCHAR(64) DEFAULT ''"), ("checkup", "JSON"),
+                ("created_at", "DATETIME"), ("updated_at", "DATETIME"),
+            ],
+            "ui_script_runs": [
+                ("script_id", "INTEGER"), ("version", "INTEGER DEFAULT 1"),
+                ("engine", "VARCHAR(32) DEFAULT 'playwright'"),
+                ("browser", "VARCHAR(32) DEFAULT 'chromium'"),
+                ("headless", "BOOLEAN DEFAULT 1"),
+                ("executor_type", "VARCHAR(16) DEFAULT 'local'"),
+                ("status", "VARCHAR(16) DEFAULT 'pending'"),
+                ("exit_code", "INTEGER"), ("logs", "TEXT"), ("failed_line", "INTEGER"),
+                ("artifacts", "JSON"), ("duration_ms", "INTEGER DEFAULT 0"),
+                ("trigger_type", "VARCHAR(16) DEFAULT 'manual'"),
+                ("trigger_by", "VARCHAR(64) DEFAULT ''"), ("created_at", "DATETIME"),
+            ],
+            "ui_storage_states": [
+                ("project_id", "INTEGER"), ("name", "VARCHAR(128)"),
+                ("filename", "VARCHAR(256) DEFAULT ''"), ("encrypted_content", "TEXT"),
+                ("created_at", "DATETIME"),
+            ],
+        }
+        all_tables = {**phase4_tables, **phase5_tables, **phase6_tables}
         for table, columns in all_tables.items():
             if not insp.has_table(table):
                 continue  # 新库由 create_all 完整建表

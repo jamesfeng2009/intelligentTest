@@ -1,0 +1,92 @@
+# =============================================================================
+# AI 测试智能体 —— UI/脚本容器执行器 Job 模板（示例，框架版/待接入）
+# -----------------------------------------------------------------------------
+# 本文件是「渲染目标」的参考样板：web/executors/k8s.py::K8sJobExecutor
+# 按 run_cfg 渲染出的清单即长这样。字段全部为占位/注释，请勿直接 apply。
+#
+# 镜像占位：python + node + playwright + chromium 一体镜像（建议自行构建，
+#          见 docs/脚本容器执行器接入.md「镜像构建步骤」）。
+# 安全边界：non-root / drop ALL caps / 不挂 SA / emptyDir 临时盘 / 超时强杀。
+# RBAC     ：下方仅注释说明，真实 ClusterRole/Role 见接入文档。
+# =============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aitest-ui-runner-<RUN_ID>            # TODO(接入): 由渲染器填入 DNS-1123 合法名
+  namespace: ai-test-workers                 # TODO(接入): 独立命名空间，按环境拆分
+  labels:
+    app: ai-test-executor
+    executor: k8s
+    framework: "true"                        # 框架版标记，便于审计/清理
+spec:
+  backoffLimit: 0                             # 失败不重试（证据要可复现）
+  ttlSecondsAfterFinished: 3600               # 完成 1h 后自动清理，防泄漏
+  activeDeadlineSeconds: 600                  # 超时强杀（防死循环 Pod 常驻）
+  template:
+    metadata:
+      labels:
+        app: ai-test-executor
+        executor: k8s
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: False     # 安全边界：默认不挂 ServiceAccount
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: runner
+          # 镜像占位：python + node + playwright + chromium
+          image: REGISTRY_PLACEHOLDER/ai-test/ui-runner:TAG_PLACEHOLDER
+          imagePullPolicy: IfNotPresent
+          workingDir: /work
+          resources:
+            requests: {cpu: "500m", memory: "512Mi"}
+            limits:   {cpu: "500m", memory: "512Mi"}
+          # 脚本经 env JOB_SCRIPT 注入（结构化，非 shell 拼接）。
+          # 占位镜像 ENTRYPOINT 约定：把 $JOB_SCRIPT 写到 /work/script.py 再执行。
+          env:
+            - name: JOB_SCRIPT
+              value: |
+                # TODO(接入): 由渲染器写入被测脚本（playwright/pytest 等）
+                print("hello from container")
+            - name: JOB_TIMEOUT
+              value: "600"
+          volumeMounts:
+            - name: work
+              mountPath: /work                  # emptyDir：用后即焚，不落宿主
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: work
+          emptyDir: {}
+# =============================================================================
+# RBAC（注释，待接入时取消注释并按需收紧）：
+#   # 仅允许在 ai-test-workers 命名空间内 create/get/delete Job、list/read Pod 日志，
+#   # 不允许跨命名空间、不允许 Patch/Watch 集群资源。
+#   apiVersion: rbac.authorization.k8s.io/v1
+#   kind: Role
+#   metadata: { name: ai-test-job-runner, namespace: ai-test-workers }
+#   rules:
+#     - apiGroups: ["batch"]
+#       resources: ["jobs"]
+#       verbs: ["create", "get", "list", "delete"]
+#     - apiGroups: [""]
+#       resources: ["pods", "pods/log"]
+#       verbs: ["get", "list"]
+# ---
+#   apiVersion: v1
+#   kind: ServiceAccount
+#   metadata: { name: ai-test-job-runner, namespace: ai-test-workers }
+# ---
+#   apiVersion: rbac.authorization.k8s.io/v1
+#   kind: RoleBinding
+#   metadata: { name: ai-test-job-runner, namespace: ai-test-workers }
+#   subjects:
+#     - kind: ServiceAccount
+#       name: ai-test-job-runner
+#       namespace: ai-test-workers
+#   roleRef: { kind: Role, name: ai-test-job-runner, apiGroup: rbac.authorization.k8s.io }
+# =============================================================================

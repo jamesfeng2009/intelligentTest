@@ -42,6 +42,8 @@ const EXTRA_PAGES = {
   'data-factory': { title: '数据工厂' },
   'app-auto':     { title: 'APP 自动化(框架)' },
   'system-config': { title: '系统配置中心' },
+  'script-record': { title: '脚本录制向导' },
+  'script-list':    { title: '脚本库与回放' },
 };
 
 const App = {
