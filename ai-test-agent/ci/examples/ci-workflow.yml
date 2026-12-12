@@ -1,78 +1,118 @@
-# GitHub Actions 示例（T50）：PR 自动触发白盒分析 + 结果回流
-# 用法：放到目标仓库 .github/workflows/ai-test.yml，按注释填写必填变量。
+# GitHub Actions 最小示例：平台需已部署并可从 Runner 访问。
+# 必需 Secrets：AI_TEST_BASE_URL、AI_TEST_CI_TOKEN（trigger+read+report）。
+# 可选 Secrets：AI_TEST_WEBHOOK_SECRET（仅 webhook 触发任务时）。
+# 不把平台 token、webhook secret 或 GitHub token 写入仓库。
 name: ai-test-regression
 
 on:
+  workflow_dispatch:
+    inputs:
+      project_id:
+        description: 平台项目 ID
+        required: true
+        type: number
+      case_ids:
+        description: API 用例 ID，逗号分隔
+        required: false
+        default: ""
+      suite_ids:
+        description: API 套件 ID，逗号分隔
+        required: false
+        default: ""
+      environment_id:
+        description: 执行环境 ID
+        required: true
+        type: number
   pull_request:
-    types: [opened, synchronize]
-  push:
-    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   ai-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0  # 白盒增量分析需要完整历史
 
-      # 1) 启动平台（演示模式：Python 服务 + 本地 sqlite + mock LLM）
+      # 平台源码仅用于运行 ci.gate；如将 ci/ 目录复制到测试仓库，可删除此步并设置 AI_TEST_AGENT_DIR=.
+      - uses: actions/checkout@v4
+        with:
+          repository: your-org/ai-test-agent
+          path: ai-test-agent
+          token: ${{ secrets.AI_TEST_AGENT_REPO_TOKEN || github.token }}
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install deps
-        run: |
-          pip install -r ai-test-agent/requirements.txt
-          pip install sqlalchemy python-multipart
+      - name: Install CI client dependencies
+        run: pip install requests
 
-      - name: Start AI Test Platform
-        run: |
-          cd ai-test-agent
-          python -m uvicorn web.app:app --port 8000 &
-          sleep 5
+      - name: Build trigger payload
+        id: payload
+        shell: bash
         env:
-          DATABASE_URL: sqlite:///./data/ci.db
-          AI_TEST_WEBHOOK_SECRET: ${{ secrets.AI_TEST_WEBHOOK_SECRET }}
-
-      # 2) 推送 Webhook：当前 commit 作为 target，父 commit 作为 base
-      #    配置了 secrets.AI_TEST_WEBHOOK_SECRET 时服务端强制校验 X-AI-Test-Token
-      - name: Trigger via webhook
+          PROJECT_ID: ${{ inputs.project_id || vars.AI_TEST_PROJECT_ID }}
+          CASE_IDS: ${{ inputs.case_ids || vars.AI_TEST_CASE_IDS }}
+          SUITE_IDS: ${{ inputs.suite_ids || vars.AI_TEST_SUITE_IDS }}
+          ENVIRONMENT_ID: ${{ inputs.environment_id || vars.AI_TEST_ENVIRONMENT_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          REPO: ${{ github.repository }}
+          TARGET_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          BASE=$(git rev-parse HEAD^ || git rev-parse HEAD)
-          curl -sS -X POST http://127.0.0.1:8000/api/ci/webhook \
-            -H "Content-Type: application/json" \
-            -H "X-AI-Test-Token: ${{ secrets.AI_TEST_WEBHOOK_SECRET }}" \
-            -d "{\"event\":\"push\",\"repo\":\"${{ github.event.repository.name }}\",\"branch\":\"${{ github.ref_name }}\",\"payload\":{\"base_commit\":\"$BASE\",\"target_commit\":\"${{ github.sha }}\"}}" \
-            -o /tmp/trigger.json
-          cat /tmp/trigger.json
-
-      # 3) 等待任务完成并取报告
-      - name: Wait & report
-        run: |
-          TASK_ID=$(python3 -c "import json;print(json.load(open('/tmp/trigger.json'))['tasks'][0])")
-          for i in $(seq 1 60); do
-            STATUS=$(curl -sS http://127.0.0.1:8000/api/tasks/$TASK_ID | python3 -c "import sys,json;print(json.load(sys.stdin)['status'])")
-            echo "task=$TASK_ID status=$STATUS"
-            [ "$STATUS" = "done" ] || [ "$STATUS" = "failed" ] && break
-            sleep 5
-          done
-          curl -sS http://127.0.0.1:8000/api/tasks/$TASK_ID/reports -o /tmp/report.json
           python3 - <<'PY'
-import json
-r = json.load(open('/tmp/report.json'))
-print(r if isinstance(r, dict) else r[:1])
-PY
+          import json, os
+          def ids(name):
+              return [int(x.strip()) for x in os.environ.get(name, "").split(",") if x.strip()]
+          payload = {
+              "project_id": int(os.environ["PROJECT_ID"]),
+              "case_ids": ids("CASE_IDS"), "suite_ids": ids("SUITE_IDS"),
+              "environment_id": int(os.environ["ENVIRONMENT_ID"]),
+              "confirm_write_scope": True,
+              "repo": os.environ["REPO"], "pr_number": int(os.environ["PR_NUMBER"]) if os.environ["PR_NUMBER"] else None,
+              "base_commit": os.environ["BASE_COMMIT"], "target_commit": os.environ["TARGET_COMMIT"],
+              "branch": os.environ.get("GITHUB_HEAD_REF") or os.environ.get("GITHUB_REF_NAME", ""),
+          }
+          with open("/tmp/ai-test-trigger.json", "w") as f:
+              json.dump(payload, f)
+          PY
 
-      # 4) 结果回流：写 PR 评论（需 GITHUB_TOKEN 权限：pull-requests: write）
-      - name: Post PR comment
-        if: github.event_name == 'pull_request'
+      # continue-on-error 仅用于保留 JUnit；最后一步用 gate.outcome 恢复失败。
+      - name: Trigger, wait, report and upsert PR comment
+        id: gate
+        continue-on-error: true
+        shell: bash
+        env:
+          AI_TEST_BASE_URL: ${{ secrets.AI_TEST_BASE_URL }}
+          AI_TEST_CI_TOKEN: ${{ secrets.AI_TEST_CI_TOKEN }}
+          AI_TEST_AGENT_DIR: ${{ github.workspace }}/ai-test-agent
+          AI_TEST_TRIGGER_FILE: /tmp/ai-test-trigger.json
+          AI_TEST_JUNIT: /tmp/ai-test-junit.xml
+          AI_TEST_EXIT_CODE_FILE: /tmp/ai-test-exit-code
+          AI_TEST_WAIT_TIMEOUT: "1800"
+          AI_TEST_POLL_INTERVAL: "5"
+          AI_TEST_PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: bash ai-test-agent/ci/examples/ci_curl.sh
+
+      - name: Upload JUnit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-test-junit
+          path: /tmp/ai-test-junit.xml
+          if-no-files-found: warn
+
+      - name: Enforce CI gate exit code
+        if: always() && steps.gate.outcome != 'success'
+        shell: bash
         run: |
-          BODY=$(curl -sS http://127.0.0.1:8000/api/ci/feedback/$TASK_ID | python3 -c "import sys,json;print(json.load(sys.stdin)['content'])")
-          jq -n --arg body "$BODY" '{body:$body}' > /tmp/comment.json
-          curl -sS -X POST \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments \
-            -d @/tmp/comment.json
+          echo "AI test gate failed; JUnit uploaded and PR feedback attempted"
+          rc=1
+          if [ -s /tmp/ai-test-exit-code ]; then rc="$(cat /tmp/ai-test-exit-code)"; fi
+          case "$rc" in 1|2|3|4|5) exit "$rc" ;; *) echo "invalid gate rc=$rc"; exit 5 ;; esac

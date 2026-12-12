@@ -2,7 +2,8 @@
 window.PAGES = window.PAGES || {};
 window.PAGES['ui-cases'] = function (parts, el) {
   const S = (window._uiCasesState = window._uiCasesState || {
-    projectId: 0, cases: [], elements: [], editing: null, draft: null, wizardStep: 1, wizardUrl: '',
+    projectId: 0, cases: [], elements: [], requirements: [], apiCases: [], environments: [], editing: null,
+    draft: null, wizardStep: 1, wizardUrl: '',
   });
 
   const ACTIONS = [
@@ -45,13 +46,23 @@ window.PAGES['ui-cases'] = function (parts, el) {
   async function loadElements() {
     S.elements = await App.api('/api/ui-elements?project_id=' + S.projectId);
   }
+  async function loadRelations() {
+    const [reqs, apis] = await Promise.all([
+      App.api('/api/trace/requirements?project_id=' + S.projectId),
+      App.api('/api/api-cases?project_id=' + S.projectId),
+    ]);
+    S.requirements = reqs.items || reqs || [];
+    S.apiCases = apis.items || apis || [];
+    const envs = await App.api('/api/api-environments?project_id=' + S.projectId);
+    S.environments = envs.items || envs || [];
+  }
 
   // ------------------------------------------------------------ 渲染骨架
   async function boot() {
     el.innerHTML = '<div class="empty">加载中…</div>';
     try {
       const projects = await loadProjects();
-      await Promise.all([loadCases(), loadElements()]);
+      await Promise.all([loadCases(), loadElements(), loadRelations()]);
       render(projects);
     } catch (e) {
       el.innerHTML = '<div class="alert">加载失败：' + esc(e.message) + '</div>';
@@ -77,7 +88,10 @@ window.PAGES['ui-cases'] = function (parts, el) {
         <div id="uc-editor">${d ? renderEditor(d) : '<div class="card empty">左侧选择用例，或点击「新建用例」</div>'}</div>
       </div>`;
 
-    $('#uc-project').onchange = async (e) => { S.projectId = +e.target.value; await loadCases(); render(projects); };
+    $('#uc-project').onchange = async (e) => {
+      S.projectId = +e.target.value; S.draft = null;
+      await Promise.all([loadCases(), loadElements(), loadRelations()]); render(projects);
+    };
     $('#uc-new').onclick = () => { S.draft = { id: null, project_id: S.projectId, name: '', description: '', engine: 'playwright', browser: 'chromium', variables: {}, steps: [], status: 'draft', tags: [] }; render(projects); };
     $$('#uc-list .link').forEach(n => n.onclick = async () => {
       S.editing = +n.dataset.id;
@@ -100,15 +114,40 @@ window.PAGES['ui-cases'] = function (parts, el) {
               <option value="selenium" ${d.engine === 'selenium' ? 'selected' : ''}>Selenium</option>
             </select></div>
         </div>
+        <div class="form-row"><label>浏览器（运行时可覆盖）</label>
+          <select id="cd-browser"><option value="chromium" ${(d.browser||'chromium')==='chromium'?'selected':''}>Chromium</option>
+            <option value="firefox" ${d.browser==='firefox'?'selected':''}>Firefox（需已安装）</option>
+            <option value="webkit" ${d.browser==='webkit'?'selected':''}>WebKit（需已安装）</option></select></div>
         <div class="form-row"><label>描述</label><input class="ipt" id="cd-desc" value="${esc(d.description || '')}"></div>
+        <div class="grid cols-3" style="gap:8px">
+          <div class="form-row"><label>关联需求（可多选）</label><select id="cd-reqs" multiple size="3">
+            ${S.requirements.map(x => `<option value="${x.id}" ${(d.requirement_ids||[]).includes(x.id)?'selected':''}>${esc(x.req_key || x.id)} ${esc(x.title || '')}</option>`).join('')}</select></div>
+          <div class="form-row"><label>关联页面元素（可多选）</label><select id="cd-elements" multiple size="3">
+            ${S.elements.map(x => `<option value="${x.id}" ${(d.element_ids||[]).includes(x.id)?'selected':''}>${esc(x.name)}</option>`).join('')}</select></div>
+          <div class="form-row"><label>API setup（全部成功才启动 UI）</label><select id="cd-setups" multiple size="3">
+            ${S.apiCases.map(x => `<option value="${x.id}" ${(d.api_setup_case_ids||[]).includes(x.id)?'selected':''}>${esc(x.name)} #${x.id}</option>`).join('')}</select></div>
+        </div>
+        <div class="grid cols-2">
+          <div class="form-row"><label>运行环境（调试/定时覆盖）</label><select id="cd-env">
+            <option value="0">用例绑定/项目默认环境</option>
+            ${S.environments.map(x => `<option value="${x.id}">${esc(x.name)} · ${esc(x.base_url || '')}</option>`).join('')}</select></div>
+          <div class="form-row"><label>Trace</label><select id="cd-trace-mode">
+            <option value="retain-on-failure">仅失败保留</option><option value="on">始终保留</option>
+            <option value="off">关闭</option></select></div>
+        </div>
         <div class="form-row"><label>变量（JSON，运行时 {{var}} 引用；base_url 可在此配）</label>
           <textarea id="cd-vars" rows="2">${esc(JSON.stringify(d.variables || {}, null, 0))}</textarea></div>
-        <div style="margin:12px 0;display:flex;gap:8px;">
+        <div class="hint" id="cd-version">${d.id ? `v${d.version || 1} · ${esc((d.content_hash || '').slice(0, 12))} · ${d.reviewed ? '当前版本已审批' : '未审批/变更后需重新审批'}` : '新建用例默认草稿'}</div>
+        <div style="margin:12px 0;display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn primary small" id="cd-save">保存</button>
-          <button class="btn ghost small" id="cd-run">▶ 运行</button>
+          <button class="btn ghost small" id="cd-run">▶ 调试运行</button>
+          ${d.id && !d.reviewed ? '<button class="btn ghost small" id="cd-review">✓ 审批当前版本</button>' : ''}
+          ${d.id ? '<button class="btn ghost small" id="cd-trace">追溯/运行证据</button>' : ''}
+          ${d.id ? '<button class="btn ghost small" id="cd-history">版本/回滚</button>' : ''}
           <button class="btn ghost small" id="cd-record">● 录制</button>
           <button class="btn ghost small" id="cd-add-step">+ 添加步骤</button>
         </div>
+        <div id="cd-history-box"></div>
         <div id="cd-run-result"></div>
       </div>
       <h4 style="margin:14px 0 8px">步骤（${steps.length}）</h4>
@@ -162,15 +201,25 @@ window.PAGES['ui-cases'] = function (parts, el) {
     d.name = $('#cd-name').value.trim();
     d.description = $('#cd-desc').value;
     d.engine = $('#cd-engine').value;
-    try { d.variables = JSON.parse($('#cd-vars').value || '{}'); } catch (e) { d.variables = {}; }
+    d.browser = $('#cd-browser').value;
+    const selected = (id) => $$('#' + id + ' option:checked').map(x => +x.value);
+    d.requirement_ids = selected('cd-reqs');
+    d.element_ids = selected('cd-elements');
+    d.api_setup_case_ids = selected('cd-setups');
+    try { d.variables = JSON.parse($('#cd-vars').value || '{}'); }
+    catch (e) { throw new Error('变量 JSON 格式错误，未保存'); }
     d.steps = $$('#cd-steps .card').map((card, i) => {
       const act = $('.cd-act', card).value;
       const paramsRaw = $('.cd-params', card).value;
-      let params = {}; try { params = JSON.parse(paramsRaw || '{}'); } catch (e) {}
+      let params = {};
+      try { params = JSON.parse(paramsRaw || '{}'); }
+      catch (e) { throw new Error(`步骤 ${i + 1} 的参数 JSON 格式错误，未保存`); }
       const at = $('.cd-at', card).value;
       return {
         seq: i + 1, action: act,
-        target: { element_id: +$('.cd-elem', card).value || null, locator_type: $('.cd-lt', card).value, locator_value: $('.cd-lv', card).value },
+        target: { ...(((S.draft.steps || [])[i] || {}).target || {}),
+                  element_id: +$('.cd-elem', card).value || null,
+                  locator_type: $('.cd-lt', card).value, locator_value: $('.cd-lv', card).value },
         params,
         assert: at ? { type: at, expected: $('.cd-ae', card).value } : null,
         timeout_ms: +$('.cd-to', card).value || 10000,
@@ -183,42 +232,144 @@ window.PAGES['ui-cases'] = function (parts, el) {
 
   function bindEditor(projects) {
     $('#cd-save').onclick = async () => {
-      const d = collectDraft();
+      let d;
+      try { d = collectDraft(); } catch (e) { alert(e.message); return; }
       if (!d.name) { alert('请填写用例名称'); return; }
+      if (d.id) d.version = S.draft.version;
       const url = d.id ? '/api/ui-cases/' + d.id : '/api/ui-cases';
       const method = d.id ? 'PUT' : 'POST';
-      const saved = await App.api(url, { method, body: JSON.stringify(d) });
+      let saved;
+      try { saved = await App.api(url, { method, body: JSON.stringify(d) }); }
+      catch (e) { alert('保存失败（可能已被他人更新，请重新加载）：' + e.message); return; }
       S.draft = saved; S.editing = saved.id;
       await loadCases();
       el.querySelector('#page-title'); // noop
       render(projects);
     };
-    $('#cd-add-step').onclick = () => { S.draft.steps = S.draft.steps || []; S.draft.steps.push(emptyStep(S.draft.steps.length + 1)); refreshStepsOnly(projects); };
+    $('#cd-add-step').onclick = () => {
+      try { collectDraft(); } catch (e) { alert(e.message); return; }
+      S.draft.steps.push(emptyStep(S.draft.steps.length + 1));
+      refreshStepsOnly();
+    };
     $('#cd-run').onclick = async () => {
       const d = collectDraft();
-      const url = d.id ? '/api/ui-cases/' + d.id : null;
-      if (!url) { alert('请先保存用例再运行'); return; }
+      if (!d.id) { alert('请先保存用例再运行'); return; }
       const box = $('#cd-run-result');
-      box.innerHTML = '<div class="alert">运行中…（等待浏览器执行，最长约 120s）</div>';
+      box.innerHTML = '<div class="alert">先保存当前编辑，再等待浏览器执行…</div>';
       try {
-        const r = await App.api(url + '/run', { method: 'POST' });
+        d.version = S.draft.version;
+        const saved = await App.api('/api/ui-cases/' + d.id, { method: 'PUT', body: JSON.stringify(d) });
+        S.draft = saved;
+        await loadCases();
+        const versionHint = $('#cd-version');
+        if (versionHint) versionHint.textContent = `v${saved.version} · ${(saved.content_hash || '').slice(0,12)} · 调试保存后为草稿，回归前需重新审批`;
+        const runBody = { browser: saved.browser || 'chromium', trace: $('#cd-trace-mode').value };
+        const envId = +$('#cd-env').value || 0;
+        if (envId) runBody.environment_id = envId;
+        const r = await App.api('/api/ui-cases/' + saved.id + '/run', {
+          method: 'POST', body: JSON.stringify(runBody) });
         box.innerHTML = renderRunResult(r);
+        try {
+          const artifacts = await App.api('/api/asset-runs/' + r.run_id + '/artifacts');
+          const list = artifacts.items || [];
+          const shots = list.filter(x => x.kind === 'screenshot');
+          box.querySelectorAll('.uc-step-shot').forEach((img, i) => {
+            if (shots[i]) { img.dataset.evidenceUrl = shots[i].download_url; img.dataset.artifactId = shots[i].artifact_id; }
+          });
+          const evidenceBox = $('#cd-artifact-list', box);
+          if (evidenceBox) evidenceBox.innerHTML = list.map(a =>
+            `<div><a class="link" href="${esc(a.download_url)}" data-artifact-id="${a.artifact_id}" data-filename="${esc(a.filename)}">${esc(a.kind)} · ${esc(a.filename)} · ${a.size_bytes} bytes</a></div>`).join('') || '<span class="muted">无已登记产物</span>';
+          bindEvidence(box);
+        } catch (e) {
+          const evidenceBox = $('#cd-artifact-list', box);
+          if (evidenceBox) evidenceBox.textContent = '产物索引加载失败：' + e.message;
+        }
       } catch (e) { box.innerHTML = '<div class="alert">运行失败：' + esc(e.message) + '</div>'; }
     };
     $('#cd-record').onclick = () => openWizard(projects);
+    if ($('#cd-review')) $('#cd-review').onclick = async () => {
+      const current = S.draft;
+      const note = prompt('审批说明（将绑定当前内容 hash）', '已核对步骤、选择器和断言');
+      if (note === null) return;
+      try {
+        const saved = await App.api('/api/ui-cases/' + current.id + '/review', {method:'POST',
+          body: JSON.stringify({version:current.version, content_hash:current.content_hash, decision:'approved', note})});
+        S.draft = saved; render(projects);
+      } catch (e) { alert('审批失败：' + e.message); }
+    };
+    if ($('#cd-trace')) $('#cd-trace').onclick = async () => {
+      try {
+        const t = await App.api('/api/ui-cases/' + S.draft.id + '/trace');
+        const box = $('#cd-history-box');
+        box.innerHTML = `<div class="card" style="margin:8px 0"><h4>追溯与最近运行</h4>
+          <div class="hint">需求：${t.requirements.map(x => esc(x.req_key)).join('、') || '—'}；
+            元素：${t.elements.map(x => esc(x.name)).join('、') || '—'}；
+            API setup：${t.api_setups.map(x => `#${x.id} ${esc(x.name)}`).join('、') || '—'}</div>
+          ${t.runs.map(r => `<div style="padding:7px 0;border-bottom:1px solid #eee">
+            <a class="link" href="#/runs" data-run-id="${r.run_id}">Run #${r.run_id}</a>
+            · v${r.case_version || '?'} · ${esc(r.browser || '')}
+            · ${esc((r.case_content_hash || '').slice(0, 12))}
+            · setup ${r.api_setup_runs.map(x => `#${x.run_id}:${esc(x.status)}`).join(',') || '—'}
+            · <a class="link" href="${esc(r.report_url)}" data-report-url="${esc(r.report_url)}">报告</a>
+            · <a class="link" href="${esc(r.artifacts_url)}" data-artifacts-run="${r.run_id}">证据/下载</a>
+          </div>`).join('') || '<div class="muted">暂无运行</div>'}</div>`;
+        box.querySelectorAll('[data-report-url]').forEach(a => a.onclick = async (e) => {
+          e.preventDefault();
+          try {
+            const blob = await App.blob(a.dataset.reportUrl);
+            const url = URL.createObjectURL(blob);
+            window.open(url, '_blank', 'noopener');
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+          } catch (err) { alert(err.message); }
+        });
+        box.querySelectorAll('[data-artifacts-run]').forEach(a => a.onclick = async (e) => {
+          e.preventDefault();
+          const data = await App.api(a.getAttribute('href'));
+          const list = data.items || [];
+          const detail = list.map(x => `${x.kind}:${x.filename}`).join('\n') || '暂无已登记产物';
+          const first = list.find(x => x.kind === 'trace' || x.kind === 'video' || x.kind === 'screenshot');
+          if (first && confirm(detail + '\n\n下载第一个产物？')) await downloadArtifact(first);
+          else alert(detail);
+        });
+      } catch (e) { alert('加载追溯失败：' + e.message); }
+    };
+    if ($('#cd-history')) $('#cd-history').onclick = async () => {
+      const current = S.draft;
+      try {
+        const rows = await App.api('/api/ui-cases/' + current.id + '/revisions');
+        const box = $('#cd-history-box');
+        box.innerHTML = `<div class="card" style="margin:8px 0"><h4>历史版本</h4>${rows.map(x =>
+          `<div style="padding:6px 0;border-bottom:1px solid #eee">v${x.version} · ${esc(x.changed_by)} · ${esc(x.change_note)}
+           <button class="btn ghost small" data-rollback="${x.version}">恢复为新版本</button>
+           <pre class="muted" style="max-height:120px;overflow:auto;white-space:pre-wrap">${esc(x.diff || '')}</pre></div>`).join('')}</div>`;
+        box.querySelectorAll('[data-rollback]').forEach(btn => btn.onclick = async () => {
+          if (!confirm(`确认以 v${btn.dataset.rollback} 内容创建新版本？当前历史不会被覆盖，回滚后需重新审批。`)) return;
+          try {
+            const saved = await App.api('/api/ui-cases/' + current.id + '/rollback', {method:'POST',
+              body: JSON.stringify({version:current.version, target_version:+btn.dataset.rollback, note:'从版本历史回滚'})});
+            S.draft = saved; render(projects);
+          } catch (e) { alert('回滚失败：' + e.message); }
+        });
+      } catch (e) { alert('加载历史失败：' + e.message); }
+    };
 
-    // 步骤行事件（增删改即时同步到 draft.steps）
+    // 结构操作前先把当前 DOM 编辑收集到 draft；重绘本身不得再从旧 DOM 反向覆盖新数组。
     function refreshStepsOnly() {
-      collectDraft();
       const holder = $('#cd-steps');
       holder.innerHTML = S.draft.steps.map((s, i) => renderStep(s, i)).join('') || '<div class="card muted">暂无步骤</div>';
       bindStepRows(projects);
     }
+    function mutateSteps(fn) {
+      try { collectDraft(); } catch (e) { alert(e.message); return; }
+      fn(S.draft.steps);
+      S.draft.steps.forEach((s, i) => { s.seq = i + 1; });
+      refreshStepsOnly();
+    }
     function bindStepRows() {
       $$('#cd-steps .card').forEach((card, i) => {
-        $('.cd-up', card).onclick = () => { const s = S.draft.steps; if (i > 0) { [s[i-1], s[i]] = [s[i], s[i-1]]; refreshStepsOnly(); } };
-        $('.cd-down', card).onclick = () => { const s = S.draft.steps; if (i < s.length - 1) { [s[i+1], s[i]] = [s[i], s[i+1]]; refreshStepsOnly(); } };
-        $('.cd-del', card).onclick = () => { S.draft.steps.splice(i, 1); refreshStepsOnly(); };
+        $('.cd-up', card).onclick = () => mutateSteps(s => { if (i > 0) [s[i-1], s[i]] = [s[i], s[i-1]]; });
+        $('.cd-down', card).onclick = () => mutateSteps(s => { if (i < s.length - 1) [s[i+1], s[i]] = [s[i], s[i+1]]; });
+        $('.cd-del', card).onclick = () => mutateSteps(s => s.splice(i, 1));
         $('.cd-elem', card).onchange = (e) => {
           const el = S.elements.find(x => x.id === +e.target.value);
           if (el) { $('.cd-lt', card).value = el.locator_type; $('.cd-lv', card).value = el.locator_value; }
@@ -226,6 +377,32 @@ window.PAGES['ui-cases'] = function (parts, el) {
       });
     }
     bindStepRows(projects);
+  }
+
+  async function downloadArtifact(a) {
+    const blob = await App.blob(a.download_url);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url; link.download = a.filename || ('artifact-' + a.artifact_id);
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  async function bindEvidence(root) {
+    root.querySelectorAll('[data-artifact-id]').forEach(a => {
+      a.onclick = async (e) => {
+        e.preventDefault();
+        try { await downloadArtifact({ artifact_id: a.dataset.artifactId,
+          filename: a.dataset.filename, download_url: a.getAttribute('href') }); }
+        catch (err) { alert(err.message); }
+      };
+    });
+    root.querySelectorAll('img[data-evidence-url]').forEach(async img => {
+      try {
+        const blob = await App.blob(img.dataset.evidenceUrl);
+        img.src = URL.createObjectURL(blob);
+      } catch (e) { img.alt = '证据加载失败：' + e.message; }
+    });
   }
 
   function renderRunResult(r) {
@@ -240,17 +417,19 @@ window.PAGES['ui-cases'] = function (parts, el) {
         </div>
         ${s.error ? `<div class="alert" style="margin:6px 0 0">${esc(s.error)}</div>` : ''}
         ${(s.logs || []).map(l => `<div class="muted mono">${esc(l)}</div>`).join('')}
-        ${s.screenshot ? `<img src="${esc(s.screenshot)}" style="max-width:320px;border:1px solid #e5e7eb;border-radius:6px;margin-top:6px">` : ''}
-        ${s.video ? `<div class="muted" style="margin-top:4px"><a class="link" href="${esc(s.video)}" target="_blank">▶ 录制视频</a></div>` : ''}
+        ${s.screenshot ? `<img class="uc-step-shot" alt="步骤截图（加载中）" style="max-width:320px;border:1px solid #e5e7eb;border-radius:6px;margin-top:6px">` : ''}
       </div>`).join('');
     return `<div class="card" style="margin-top:12px"><b>运行 #${r.run_id}</b>：${r.passed} 通过 / ${r.failed} 失败
-      ${r.simulated ? '<span class="tag amber">模拟模式</span>' : ''}
-      <div style="margin-top:8px">${rows}</div></div>`;
+      <span class="tag ${r.simulated ? 'orange' : 'green'}">${r.simulated ? '⚠ simulated：未启动浏览器' : '真实浏览器执行'}</span>
+      <span class="muted">v${r.case_version || '?'} · ${esc((r.content_hash || '').slice(0,12))}</span>
+      <div style="margin-top:8px">${rows}</div>
+      <h4>截图 / 视频 / Trace 产物</h4><div id="cd-artifact-list" class="hint">加载中…</div></div>`;
   }
 
   // ------------------------------------------------------------ 录制三步向导
   function openWizard(projects) {
     S.wizardStep = 1;
+    S.wizardMode = S.wizardMode || 'record';
     const mask = document.createElement('div');
     mask.className = 'modal-mask';
     mask.id = 'uc-wizard-mask';
@@ -258,12 +437,18 @@ window.PAGES['ui-cases'] = function (parts, el) {
     const draw = () => {
       const stepsBar = `<div class="steps" style="margin-bottom:16px">
         <div class="step ${S.wizardStep >= 1 ? 'active' : ''}">1 输入 URL</div>
-        <div class="step ${S.wizardStep >= 2 ? 'active' : ''}">2 粘贴 codegen 脚本</div>
+        <div class="step ${S.wizardStep >= 2 ? 'active' : ''}">2 ${S.wizardMode === 'natural' ? '输入明确指令' : '粘贴 codegen 脚本'}</div>
         <div class="step ${S.wizardStep >= 3 ? 'active' : ''}">3 预览导入</div></div>`;
       let body = '';
       if (S.wizardStep === 1) {
-        body = `<div class="form-row"><label>目标 URL</label><input class="ipt" id="wz-url" value="${esc(S.wizardUrl)}" placeholder="https://example.com/login"></div>
-          <div class="hint">下一步会引导你用 Playwright codegen 在本机录制并把脚本粘贴进来。</div>`;
+        body = `<div class="form-row"><label>导入方式</label><select id="wz-mode" class="ipt">
+            <option value="record" ${S.wizardMode==='record'?'selected':''}>Playwright codegen 录制脚本</option>
+            <option value="natural" ${S.wizardMode==='natural'?'selected':''}>确定性自然语言步骤</option></select></div>
+          <div class="form-row"><label>目标 URL</label><input class="ipt" id="wz-url" value="${esc(S.wizardUrl)}" placeholder="https://example.com/login"></div>
+          <div class="hint">${S.wizardMode==='natural' ? '只转换明确指令，不猜测缺失定位器；无法识别的行会提示，草稿仍需人工核对。' : '下一步引导你用 Playwright codegen 在本机录制并粘贴脚本。'}</div>`;
+      } else if (S.wizardStep === 2 && S.wizardMode === 'natural') {
+        body = `<div class="hint">示例：打开 ${esc(S.wizardUrl || 'https://example.com')}；填写 label=用户名 为 admin；点击 role=button[name=登录]；等待文本 首页</div>
+          <textarea id="wz-code" rows="10" style="width:100%;font-family:monospace;font-size:12px" placeholder="打开 https://...&#10;填写 label=关键词 为 hello&#10;点击 role=button[name=搜索]&#10;等待文本 查询完成"></textarea>`;
       } else if (S.wizardStep === 2) {
         body = `<div class="hint" style="margin-bottom:8px">本机执行：<code>npx playwright codegen ${esc(S.wizardUrl || '<目标URL>')}</code>，在打开的浏览器里操作，把终端生成的脚本粘贴到下方：</div>
           <textarea id="wz-code" rows="10" style="width:100%;font-family:monospace;font-size:12px" placeholder="await page.goto('https://...')&#10;await page.getByLabel('用户名').fill('admin')&#10;await page.getByRole('button',{name:'登录'}).click()"></textarea>`;
@@ -281,6 +466,7 @@ window.PAGES['ui-cases'] = function (parts, el) {
         </div></div>`;
       $('#wz-close', mask).onclick = () => mask.remove();
       $('#wz-back', mask).onclick = () => { S.wizardStep--; draw(); };
+      if ($('#wz-mode', mask)) $('#wz-mode', mask).onchange = e => { S.wizardMode = e.target.value; draw(); };
       $('#wz-next', mask).onclick = async () => {
         if (S.wizardStep === 1) {
           S.wizardUrl = $('#wz-url', mask).value.trim();
@@ -288,7 +474,9 @@ window.PAGES['ui-cases'] = function (parts, el) {
         } else if (S.wizardStep === 2) {
           const code = $('#wz-code', mask).value;
           try {
-            const r = await App.api('/api/ui-import-record', { method: 'POST', body: JSON.stringify({ codegen: code, auto_save: false }) });
+            const endpoint = S.wizardMode === 'natural' ? '/api/ui-import-natural' : '/api/ui-import-record';
+            const payload = S.wizardMode === 'natural' ? { text: code, auto_save: false } : { codegen: code, auto_save: false };
+            const r = await App.api(endpoint, { method: 'POST', body: JSON.stringify(payload) });
             S.wizardSteps = r.steps;
             S.wizardStep = 3; draw();
           } catch (e) { alert('解析失败：' + e.message); }

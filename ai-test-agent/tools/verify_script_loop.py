@@ -177,12 +177,21 @@ with sync_playwright() as p:
                      base_url="https://demo.test", timeout=10)
     check("JS 通道 ui_service 不可达→degraded", rjs["status"] == "degraded",
           f"{rjs['status']} / {rjs.get('skip_reason')}")
-    # Python 通道：本机无 playwright → 明确 SKIP + 安装指引
-    rpy = run_script("import playwright.sync_api\nprint('hi')\n", language="python", timeout=10)
-    check("Python 通道缺 playwright → skipped", rpy["status"] == "skipped",
+    # Python 通道：真正启动浏览器；二进制缺失必须 SKIP + 安装指引，已安装则真实 passed。
+    py_browser_code = (
+        "from playwright.sync_api import sync_playwright\n"
+        "with sync_playwright() as p:\n"
+        "    b = p.chromium.launch(headless=True)\n"
+        "    b.close()\n"
+    )
+    rpy = run_script(py_browser_code, language="python", timeout=20)
+    check("Python 浏览器通道 passed 或缺二进制明确 skipped", rpy["status"] in {"passed", "skipped"},
           f"{rpy['status']} / {rpy.get('skip_reason')}")
-    check("SKIP 带安装指引", "playwright" in (rpy.get("skip_reason") or ""),
-          rpy.get("skip_reason") or "")
+    if rpy["status"] == "skipped":
+        check("SKIP 带安装指引", "playwright install chromium" in (rpy.get("skip_reason") or ""),
+              rpy.get("skip_reason") or "")
+    else:
+        check("Python Chromium 真实启动成功（非 SKIP）", rpy.get("exit_code") == 0, rpy)
     # 端到端 run 接口：后台异步 → 轮询终态
     rrun = client.post(f"/api/scripts/{sid}/run", json={"headless": True})
     check("/run 200", rrun.status_code == 200, rrun.text)
@@ -269,15 +278,16 @@ with sync_playwright() as p:
     check("确认后 version 增长", conf.json().get("version", 0) > imp1.json()["version"],
           str(conf.json()))
 
-    # ---------------- ⑧ 定时任务 target_type=script ----------------
-    print("\n=== ⑧ 定时任务 script 类型 ===")
+    # ---------------- ⑧ 调度目标边界 ----------------
+    print("\n=== ⑧ 调度目标边界（script 尚无执行器，不创建无效规则） ===")
     sc = client.post("/api/schedules", json={
         "project_id": pid, "name": "每日脚本回归", "target_type": "script",
         "target_id": sid, "cron": "0 9 * * *",
     })
-    check("建 script 定时 201", sc.status_code == 201, sc.text)
-    check("target_type 落库=script", sc.json().get("target_type") == "script",
-          str(sc.json()))
+    check("不支持的 script 调度明确 400", sc.status_code == 400 and
+          bool(sc.json().get("detail")), sc.text)
+    with SessionLocal() as db:
+        check("拒绝后不落无效调度", db.query(m.Schedule).filter_by(target_type="script").count() == 0)
     # 非法 target_type 被拒
     bad = client.post("/api/schedules", json={
         "project_id": pid, "name": "x", "target_type": "nonsense",

@@ -9,9 +9,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from sqlalchemy import and_, or_
+
 from ..db import get_session
-from ..models import ReviewComment
+from .. import models as m
 from .auth import require_role
+from .. import api_assets
 
 router = APIRouter()
 
@@ -53,6 +56,56 @@ REVIEW_TEMPLATES: dict[str, dict] = {
 }
 
 
+def _owned_case(db: Session, case_id: int, case_type: str, user: dict, *, write: bool = False):
+    """返回 (资产, 规范 asset_type)，先按可访问项目过滤候选，避免同 ID 跨表串流。"""
+    from ..api_assets import can_access_project, require_project
+    case_id = int(case_id or 0)
+    candidates: list[tuple[object, str]] = []
+    if case_type in ("api", "api_case"):
+        if case_type == "api_case":
+            row = db.get(m.ApiCase, case_id)
+            if row: candidates.append((row, "api_case"))
+        else:
+            # 旧别名固定指向 TestCase；新 ApiCase 必须显式 api_case，避免同 ID 串流。
+            row = db.get(m.TestCase, case_id)
+            if row and row.case_type == "api":
+                candidates.append((row, "test_case"))
+            elif (api := db.get(m.ApiCase, case_id)) is not None:
+                candidates.append((api, "api_case"))
+    elif case_type in ("ui", "ui_case"):
+        if case_type == "ui_case":
+            row = db.get(m.UiCase, case_id)
+            if row: candidates.append((row, "ui_case"))
+        else:
+            # 旧别名固定指向 TestCase；只有不存在旧 UI 时才兼容早期 UiCase 调用。
+            row = db.get(m.TestCase, case_id)
+            if row and row.case_type == "ui":
+                candidates.append((row, "test_case"))
+            elif (ui := db.get(m.UiCase, case_id)) is not None:
+                candidates.append((ui, "ui_case"))
+    elif case_type in ("functional", "test_case", "unit"):
+        row = db.get(m.TestCase, case_id)
+        allowed = {"functional"} if case_type == "test_case" else {case_type}
+        if row and row.case_type in allowed: candidates.append((row, "test_case"))
+    else:
+        raise HTTPException(422, f"不支持的 case_type: {case_type}")
+
+    visible = []
+    for case, asset_type in candidates:
+        project = db.get(m.Project, case.project_id)
+        if project is not None and can_access_project(db, project, user=user, write=False):
+            visible.append((case, asset_type))
+    if not visible:
+        # 不向非成员区分“不存在”和“存在但无权”，也不暴露另一项目的同 ID 候选。
+        raise HTTPException(404, "用例不存在或无权访问")
+    if len(visible) > 1:
+        raise HTTPException(409, "case_type 存在跨资产歧义，请明确使用 api_case/ui_case/test_case")
+    case, asset_type = visible[0]
+    if write:
+        require_project(db, case.project_id, write=True, user=user)
+    return case, asset_type
+
+
 @router.get("/review-comments/templates")
 def list_templates(user: dict = Depends(require_role("knowledge", "r"))):
     return {"items": [{"type": k, **v} for k, v in REVIEW_TEMPLATES.items()]}
@@ -63,9 +116,14 @@ def list_comments(case_id: int, case_type: str = "functional",
                   db: Session = Depends(get_session),
                   user: dict = Depends(require_role("knowledge", "r"))):
     """按用例拉取评论，返回平铺列表 + parent_id 层级树。"""
-    rows = (db.query(ReviewComment)
-            .filter(ReviewComment.case_id == case_id, ReviewComment.case_type == case_type)
-            .order_by(ReviewComment.id).all())
+    case, asset_type = _owned_case(db, case_id, case_type, user)
+    rows = (db.query(m.ReviewComment)
+            .filter(m.ReviewComment.case_id == case_id,
+                    m.ReviewComment.project_id == case.project_id,
+                    or_(m.ReviewComment.asset_type == asset_type,
+                        and_(m.ReviewComment.asset_type == "",
+                             m.ReviewComment.case_type == case_type)))
+            .order_by(m.ReviewComment.id).all())
     flat = [{
         "id": r.id, "case_id": r.case_id, "case_type": r.case_type,
         "parent_id": r.parent_id, "author": r.author, "content": r.content,
@@ -86,18 +144,26 @@ def list_comments(case_id: int, case_type: str = "functional",
 @router.post("/review-comments", status_code=201)
 def create_comment(body: dict, db: Session = Depends(get_session),
                    user: dict = Depends(require_role("knowledge", "w"))):
-    case_id = int(body.get("case_id", 0) or 0)
+    case_id = api_assets.parse_int(body.get("case_id", 0) or 0, "case_id")
     if case_id <= 0:
         raise HTTPException(422, "case_id 必填")
     case_type = str(body.get("case_type", "functional") or "functional")
-    parent_id = int(body.get("parent_id", 0) or 0)
+    case, asset_type = _owned_case(db, case_id, case_type, user, write=True)
+    if body.get("project_id") not in (None, ""):
+        claimed_pid = api_assets.parse_int(body["project_id"], "project_id")
+        if claimed_pid != int(case.project_id):
+            raise HTTPException(422, "project_id 与用例所属项目不一致")
+    parent_id = api_assets.parse_int(body.get("parent_id", 0) or 0, "parent_id")
     template_type = str(body.get("template_type", "") or "")
     content = str(body.get("content", "") or "").strip()
 
     # 回复校验：parent 必须存在且属于同一用例
     if parent_id:
-        parent = db.get(ReviewComment, parent_id)
-        if parent is None or parent.case_id != case_id or parent.case_type != case_type:
+        parent = db.get(m.ReviewComment, parent_id)
+        if (parent is None or parent.case_id != case_id or
+                parent.project_id != case.project_id or
+                not (parent.asset_type == asset_type or
+                     (not parent.asset_type and parent.case_type == case_type))):
             raise HTTPException(422, "回复的父评论不存在或不属于该用例")
 
     # 带模板且无正文 → 自动生成检查项
@@ -111,9 +177,9 @@ def create_comment(body: dict, db: Session = Depends(get_session),
     if not content:
         raise HTTPException(422, "content 与 template_type 至少填一个")
 
-    row = ReviewComment(
-        project_id=body.get("project_id"),
-        case_id=case_id, case_type=case_type, parent_id=parent_id,
+    row = m.ReviewComment(
+        project_id=case.project_id,
+        case_id=case_id, case_type=case_type, asset_type=asset_type, parent_id=parent_id,
         author=user["username"], content=content, template_type=template_type,
     )
     db.add(row)

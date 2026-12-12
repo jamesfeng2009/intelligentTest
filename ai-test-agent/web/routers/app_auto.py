@@ -18,7 +18,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..db import get_session
-from ..models import AppCase, AppRun, Project
+from .. import api_assets
+from ..api_assets import accessible_project_ids, get_owned, require_project
+from ..models import AppCase, AppRun
 import appauto
 from .auth import require_role
 
@@ -69,18 +71,21 @@ def _case_to_dict(c: AppCase) -> dict:
 @router.get("/cases")
 def list_cases(project_id: int | None = None, db: Session = Depends(get_session),
                user: dict = Depends(require_role("project", "r"))):
-    q = db.query(AppCase).order_by(AppCase.id.desc())
-    if project_id:
-        q = q.filter_by(project_id=project_id)
+    if project_id is not None:
+        require_project(db, project_id, user=user)
+        q = db.query(AppCase).filter_by(project_id=project_id)
+    else:
+        allowed = accessible_project_ids(db, user)
+        q = db.query(AppCase).filter(AppCase.project_id.in_(allowed or [-1]))
+    q = q.order_by(AppCase.id.desc())
     return [_case_to_dict(c) for c in q.limit(200).all()]
 
 
 @router.post("/cases", status_code=201)
 def create_case(body: dict, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("project", "w"))):
-    project_id = int(body.get("project_id") or 0)
-    if db.get(Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    project_id = api_assets.body_int(body, "project_id")
+    require_project(db, project_id, write=True, user=user)
     name = str(body.get("name", "")).strip()
     if not name:
         raise HTTPException(400, "用例名称必填")
@@ -97,9 +102,7 @@ def create_case(body: dict, db: Session = Depends(get_session),
 @router.post("/cases/{case_id}/run")
 def run_case(case_id: int, body: dict | None = None, db: Session = Depends(get_session),
              user: dict = Depends(require_role("project", "w"))):
-    c = db.get(AppCase, case_id)
-    if c is None:
-        raise HTTPException(404, "用例不存在")
+    c = get_owned(db, AppCase, case_id, label="App 用例", write=True, user=user)
 
     # 1) 选设备：页面可指定 serial，否则尝试从池子占一台 idle；占不到也不报错（桩）
     serial = str((body or {}).get("serial", "")).strip()

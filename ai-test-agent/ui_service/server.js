@@ -160,9 +160,9 @@ app.post('/api/ui/run', async (req, res) => {
 });
 
 // ---------- UI 编排：结构化步骤执行（双引擎 + 统一证据） ----------
-// body: { task_id, base_url, steps:[...], engine: playwright|selenium, browser, timeout }
+// body: { task_id, base_url, steps:[...], engine: playwright|selenium, browser, trace, timeout }
 app.post('/api/ui/run_steps', async (req, res) => {
-  const { task_id, base_url, steps, engine, browser, timeout } = req.body || {};
+  const { task_id, base_url, steps, engine, browser, trace, timeout } = req.body || {};
   if (!Array.isArray(steps) || steps.length === 0) {
     return res.status(400).json({ status: 'error', error: 'steps 必须是非空数组' });
   }
@@ -174,6 +174,7 @@ app.post('/api/ui/run_steps', async (req, res) => {
       steps,
       engine: engine || 'playwright',
       browser: browser || 'chromium',
+      trace,
       timeout: timeout || 120000,
     });
     log('info', 'ui_run_steps_done', { task_id, status: result.status, engine: result.engine,

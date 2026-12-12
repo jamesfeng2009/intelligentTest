@@ -20,10 +20,13 @@ from typing import Any
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from ..db import get_session
 from .. import models as m
+from .. import api_assets
+from ..api_assets import accessible_project_ids
 from .auth import require_role
 from .evidence import FAILURE_STATUSES, SUCCESS_STATUSES
 
@@ -59,6 +62,53 @@ def _clean_incoming(cfg: dict, existing: dict | None) -> dict:
     return out
 
 
+def _require_project(db: Session, project_id: int, user: dict, *, write: bool = False):
+    from ..api_assets import require_project
+    return require_project(db, int(project_id or 0), write=write, user=user)
+
+
+def _can_read_project(db: Session, project_id: int, user: dict) -> bool:
+    if int(project_id or 0) == 0:
+        return True
+    from ..api_assets import can_access_project
+    project = db.get(m.Project, int(project_id))
+    return project is not None and can_access_project(db, project, user=user, write=False)
+
+
+def _channel(db: Session, ch_id: int, user: dict, *, write: bool = False) -> m.NotifyChannel:
+    ch = db.get(m.NotifyChannel, int(ch_id or 0))
+    if ch is None:
+        raise HTTPException(404, "通道不存在")
+    if ch.project_id:
+        _require_project(db, ch.project_id, user, write=write)
+    elif write and user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可修改全局通知通道")
+    return ch
+
+
+def _rule(db: Session, rule_id: int, user: dict, *, write: bool = False) -> m.NotifyRule:
+    rule = db.get(m.NotifyRule, int(rule_id or 0))
+    if rule is None:
+        raise HTTPException(404, "规则不存在")
+    if rule.project_id:
+        _require_project(db, rule.project_id, user, write=write)
+    elif write and user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可修改全局通知规则")
+    return rule
+
+
+def _check_channels(db: Session, project_id: int, channel_ids: list[int], user: dict) -> None:
+    for cid in channel_ids:
+        ch = db.get(m.NotifyChannel, int(cid))
+        if ch is None or not ch.enabled:
+            raise HTTPException(422, f"通知通道 {cid} 不存在或未启用")
+        if ch.project_id and int(ch.project_id) != int(project_id or 0):
+            raise HTTPException(422, f"通道 {cid} 不属于当前项目")
+        elif not ch.project_id and project_id:
+            # 项目规则可以使用管理员创建的全局通道。
+            continue
+
+
 def _channel_dict(c: m.NotifyChannel) -> dict:
     return {
         "id": c.id, "project_id": c.project_id, "name": c.name,
@@ -80,6 +130,7 @@ def _rule_dict(r: m.NotifyRule) -> dict:
 def _record_dict(rec: m.NotifyRecord) -> dict:
     return {
         "id": rec.id, "rule_id": rec.rule_id, "channel_id": rec.channel_id,
+        "project_id": rec.project_id, "run_type": rec.run_type,
         "run_id": rec.run_id, "task_event": rec.task_event,
         "delivered": rec.delivered, "detail": rec.detail or "",
         "created_at": rec.created_at.isoformat() if rec.created_at else None,
@@ -90,11 +141,17 @@ def _record_dict(rec: m.NotifyRecord) -> dict:
 @router.get("/notify-channels")
 def list_channels(project_id: int | None = None, db: Session = Depends(get_session),
                   user: dict = Depends(require_role("system", "r"))):
-    q = db.query(m.NotifyChannel).order_by(m.NotifyChannel.id.desc())
     if project_id is not None:
-        q = q.filter(
+        if project_id:
+            _require_project(db, project_id, user)
+        q = db.query(m.NotifyChannel).filter(
             (m.NotifyChannel.project_id == project_id) | (m.NotifyChannel.project_id == 0))
-    return [_channel_dict(c) for c in q.all()]
+    else:
+        q = db.query(m.NotifyChannel)
+        if user.get("role") != "admin":
+            allowed = [pid for pid in accessible_project_ids(db, user) if pid]
+            q = q.filter(m.NotifyChannel.project_id.in_(allowed + [0]))
+    return [_channel_dict(c) for c in q.order_by(m.NotifyChannel.id.desc()).all()]
 
 
 @router.post("/notify-channels", status_code=201)
@@ -102,12 +159,19 @@ def create_channel(body: dict, db: Session = Depends(get_session),
                     user: dict = Depends(require_role("system", "w"))):
     name = str(body.get("name") or "").strip()
     ctype = str(body.get("channel_type") or "")
+    raw_project_id = body.get("project_id")
+    project_id = api_assets.parse_int(0 if raw_project_id in (None, "") else raw_project_id,
+                                      "project_id")
+    if project_id:
+        _require_project(db, project_id, user, write=True)
+    elif user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可创建全局通知通道")
     if not name:
         raise HTTPException(400, "通道名称必填")
     if ctype not in VALID_CHANNEL_TYPES:
         raise HTTPException(400, f"channel_type 必须是 {sorted(VALID_CHANNEL_TYPES)} 之一")
     ch = m.NotifyChannel(
-        project_id=int(body.get("project_id") or 0), name=name, channel_type=ctype,
+        project_id=project_id, name=name, channel_type=ctype,
         config=_clean_incoming(body.get("config") or {}, {}),
         enabled=bool(body.get("enabled", True)),
     )
@@ -120,9 +184,7 @@ def create_channel(body: dict, db: Session = Depends(get_session),
 @router.put("/notify-channels/{ch_id}")
 def update_channel(ch_id: int, body: dict, db: Session = Depends(get_session),
                    user: dict = Depends(require_role("system", "w"))):
-    ch = db.get(m.NotifyChannel, ch_id)
-    if ch is None:
-        raise HTTPException(404, "通道不存在")
+    ch = _channel(db, ch_id, user, write=True)
     if "name" in body:
         ch.name = str(body["name"]).strip() or ch.name
     if "channel_type" in body:
@@ -141,9 +203,7 @@ def update_channel(ch_id: int, body: dict, db: Session = Depends(get_session),
 @router.delete("/notify-channels/{ch_id}", status_code=204)
 def delete_channel(ch_id: int, db: Session = Depends(get_session),
                    user: dict = Depends(require_role("system", "w"))):
-    ch = db.get(m.NotifyChannel, ch_id)
-    if ch is None:
-        raise HTTPException(404, "通道不存在")
+    ch = _channel(db, ch_id, user, write=True)
     db.delete(ch)
     db.commit()
 
@@ -152,29 +212,41 @@ def delete_channel(ch_id: int, db: Session = Depends(get_session),
 @router.get("/notify-rules")
 def list_rules(project_id: int | None = None, db: Session = Depends(get_session),
                user: dict = Depends(require_role("system", "r"))):
-    q = db.query(m.NotifyRule).order_by(m.NotifyRule.id.desc())
     if project_id is not None:
-        q = q.filter(
+        if project_id:
+            _require_project(db, project_id, user)
+        q = db.query(m.NotifyRule).filter(
             (m.NotifyRule.project_id == project_id) | (m.NotifyRule.project_id == 0))
-    return [_rule_dict(r) for r in q.all()]
+    else:
+        q = db.query(m.NotifyRule)
+        if user.get("role") != "admin":
+            allowed = [pid for pid in accessible_project_ids(db, user) if pid]
+            q = q.filter(m.NotifyRule.project_id.in_(allowed + [0]))
+    return [_rule_dict(r) for r in q.order_by(m.NotifyRule.id.desc()).all()]
 
 
 @router.post("/notify-rules", status_code=201)
 def create_rule(body: dict, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("system", "w"))):
     name = str(body.get("name") or "").strip()
+    project_id = api_assets.body_int(body, "project_id")
+    if project_id:
+        _require_project(db, project_id, user, write=True)
+    elif user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可创建全局通知规则")
     if not name:
         raise HTTPException(400, "规则名称必填")
     chs = body.get("channel_ids") or []
     if not isinstance(chs, list) or not chs:
         raise HTTPException(400, "至少选择一个通知通道")
+    _check_channels(db, project_id, [int(x) for x in chs], user)
     r = m.NotifyRule(
-        project_id=int(body.get("project_id") or 0), name=name,
+        project_id=project_id, name=name,
         channel_ids=[int(x) for x in chs],
         on_success=bool(body.get("on_success", True)),
         on_failure=bool(body.get("on_failure", True)),
         target_type=str(body.get("target_type") or ""),
-        target_id=int(body.get("target_id") or 0),
+        target_id=api_assets.body_int(body, "target_id"),
         enabled=bool(body.get("enabled", True)),
     )
     db.add(r)
@@ -186,9 +258,9 @@ def create_rule(body: dict, db: Session = Depends(get_session),
 @router.put("/notify-rules/{rule_id}")
 def update_rule(rule_id: int, body: dict, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("system", "w"))):
-    r = db.get(m.NotifyRule, rule_id)
-    if r is None:
-        raise HTTPException(404, "规则不存在")
+    r = _rule(db, rule_id, user, write=True)
+    if "channel_ids" in body:
+        _check_channels(db, r.project_id, [int(x) for x in (body["channel_ids"] or [])], user)
     if "name" in body:
         r.name = str(body["name"]).strip() or r.name
     if "channel_ids" in body:
@@ -200,7 +272,7 @@ def update_rule(rule_id: int, body: dict, db: Session = Depends(get_session),
     if "target_type" in body:
         r.target_type = str(body["target_type"] or "")
     if "target_id" in body:
-        r.target_id = int(body["target_id"] or 0)
+        r.target_id = api_assets.body_int(body, "target_id")
     if "enabled" in body:
         r.enabled = bool(body["enabled"])
     db.commit()
@@ -211,21 +283,48 @@ def update_rule(rule_id: int, body: dict, db: Session = Depends(get_session),
 @router.delete("/notify-rules/{rule_id}", status_code=204)
 def delete_rule(rule_id: int, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("system", "w"))):
-    r = db.get(m.NotifyRule, rule_id)
-    if r is None:
-        raise HTTPException(404, "规则不存在")
+    r = _rule(db, rule_id, user, write=True)
     db.delete(r)
     db.commit()
 
 
 # --------------------------- 投递记录（只读） ---------------------------
 @router.get("/notify-records")
-def list_records(run_id: int | None = None, limit: int = 200, db: Session = Depends(get_session),
+def list_records(run_id: int | None = None, run_type: str | None = None,
+                 project_id: int | None = None, limit: int = 200,
+                 db: Session = Depends(get_session),
                  user: dict = Depends(require_role("system", "r"))):
-    q = db.query(m.NotifyRecord).order_by(m.NotifyRecord.id.desc())
-    if run_id:
-        q = q.filter_by(run_id=run_id)
-    return [_record_dict(x) for x in q.limit(limit).all()]
+    q = db.query(m.NotifyRecord)
+    if run_id is not None:
+        q = q.filter(m.NotifyRecord.run_id == run_id)
+    if run_type:
+        q = q.filter(m.NotifyRecord.run_type == run_type)
+    if project_id is not None:
+        if project_id:
+            _require_project(db, project_id, user)
+        elif user.get("role") != "admin":
+            raise HTTPException(404, "全局历史通知仅管理员可查看")
+        q = q.filter(m.NotifyRecord.project_id == project_id)
+    elif user.get("role") != "admin":
+        allowed = [pid for pid in accessible_project_ids(db, user) if pid]
+        # 新记录有 project_id；旧记录通过所属规则推断，不能默认全部可见。
+        visible_rule_ids = [x[0] for x in db.query(m.NotifyRule.id).filter(
+            m.NotifyRule.project_id.in_(allowed)).all()]
+        q = q.filter(or_(m.NotifyRecord.project_id.in_(allowed),
+                         m.NotifyRecord.rule_id.in_(visible_rule_ids)))
+    rows = q.order_by(m.NotifyRecord.id.desc()).limit(min(max(limit, 1), 1000)).all()
+    if user.get("role") != "admin" and project_id is None:
+        rows = [x for x in rows if x.project_id and _can_read_project(db, x.project_id, user)]
+    elif run_id is not None and rows:
+        # 即使调用方未给 project_id，也不能凭全局角色读取其他项目 run 的记录。
+        for row in rows:
+            pid = row.project_id
+            if not pid:
+                rule = db.get(m.NotifyRule, row.rule_id)
+                pid = rule.project_id if rule else 0
+            if not pid or not _can_read_project(db, pid, user):
+                raise HTTPException(404, "运行不存在或无权访问")
+    return [_record_dict(x) for x in rows]
 
 
 # --------------------------- 消息组装与投递 ---------------------------
@@ -360,7 +459,12 @@ def evaluate_and_dispatch(db: Session, run_id: int) -> int:
     if task_event is None:
         return 0
     # 幂等：该 run 已派发过则跳过
-    already = db.query(m.NotifyRecord).filter_by(run_id=run_id).first()
+    already = db.query(m.NotifyRecord).filter(
+        m.NotifyRecord.run_id == run_id,
+        or_((m.NotifyRecord.run_type == "asset") &
+            (m.NotifyRecord.project_id == run.project_id),
+            (m.NotifyRecord.run_type == "") &
+            m.NotifyRecord.project_id.in_([0, run.project_id]))).first()
     if already is not None:
         return 0
 
@@ -376,7 +480,8 @@ def evaluate_and_dispatch(db: Session, run_id: int) -> int:
                 continue
             delivered, detail = deliver(ch, text)
             rec = m.NotifyRecord(
-                rule_id=rule.id, channel_id=ch.id, run_id=run_id,
+                rule_id=rule.id, channel_id=ch.id, project_id=run.project_id,
+                run_type="asset", run_id=run_id,
                 task_event=task_event, delivered=bool(delivered), detail=detail,
             )
             db.add(rec)
@@ -392,7 +497,12 @@ def poll_pending_notifications(db: Session) -> int:
             .order_by(m.AssetRun.id.desc()).limit(100).all())
     dispatched = 0
     for run in runs:
-        already = db.query(m.NotifyRecord).filter_by(run_id=run.id).first()
+        already = db.query(m.NotifyRecord).filter(
+            m.NotifyRecord.run_id == run.id,
+            or_((m.NotifyRecord.run_type == "asset") &
+                (m.NotifyRecord.project_id == run.project_id),
+                (m.NotifyRecord.run_type == "") &
+                m.NotifyRecord.project_id.in_([0, run.project_id]))).first()
         if already is not None:
             continue
         try:

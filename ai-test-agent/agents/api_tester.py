@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -107,12 +108,27 @@ class APITester:
     def run(self, task: TestTask, plan: TestPlan, spec_path: str | None = None, base_url: str | None = None,
             rag_context: str = "") -> dict:
         set_agent_context("api_tester")
-        base_url = base_url or task.meta.get("base_url") or DEFAULT_BASE_URL
-        spec_path = spec_path or task.meta.get("openapi_path") or str(Path(__file__).parent.parent / "examples" / "openapi_demo.yaml")
+        base_url = base_url or task.meta.get("base_url")
+        spec_path = spec_path or task.meta.get("openapi_path")
+        if not spec_path:
+            return {"summary": "未提供 OpenAPI 规格，任务阻断", "results": [{
+                "name": "openapi_input", "status": "blocked", "error": "缺少 openapi_path/spec_id"}],
+                    "base_url": base_url or "", "cases": []}
+        if not base_url:
+            return {"summary": "未配置 Base URL，任务阻断；不会请求默认 demo", "results": [{
+                "name": "base_url", "status": "blocked", "error": "缺少 base_url/environment_id"}],
+                    "base_url": "", "cases": []}
 
-        # 1) 接口解析（程序）
+        # 1) 接口解析（程序）；任务级范围在生成前过滤。
         endpoints = parse_openapi(spec_path)
+        selected_keys = set(task.meta.get("endpoint_keys") or [])
+        if selected_keys:
+            endpoints = [e for e in endpoints if f"{e['method']} {e['path']}" in selected_keys]
         log_event(logger, "endpoints_parsed", {"count": len(endpoints), "paths": [e["path"] for e in endpoints][:8]})
+        if not endpoints:
+            return {"summary": "所选接口范围为空，任务阻断", "results": [{
+                "name": "openapi_scope", "status": "blocked", "error": "所选接口范围为空"}],
+                    "base_url": base_url, "cases": []}
 
         # 2) 用例生成（B12：知识库三类知识注入 + LLM + 程序校验）
         # C1：把 base_url 透传，生成后立即做只读 dry-run（离线时如实降级）
@@ -126,15 +142,25 @@ class APITester:
             self.artifacts.write("api_tester", "api_test_cases", code, "code")
 
         # 4) 执行
-        results = self._execute(code, base_url, task.task_id)
-        passed = sum(1 for r in results if r["status"] == "passed")
-        summary = f"API 测试完成：{passed}/{len(results)} 通过（base_url={base_url}）"
-        log_event(logger, "api_done", {"passed": passed, "total": len(results)})
-        return {"summary": summary, "results": results, "base_url": base_url, "cases": cases}
+        runtime_env = {"headers": task.meta.get("auth_headers") or {},
+                       "variables": task.meta.get("runtime_variables") or {}}
+        results = self._execute(code, base_url, task.task_id, runtime_env=runtime_env)
+        from web.execution import summarize
+
+        stats = summarize(results)
+        summary = (
+            f"API 测试完成：{stats['passed']}/{stats['total']} 通过（base_url={base_url}）；"
+            f"failed={stats['failed']}, error={stats['error']}, timeout={stats['timeout']}"
+        )
+        log_event(logger, "api_done", {"passed": stats["passed"], "total": stats["total"],
+                                        "error": stats["error"], "timeout": stats["timeout"]})
+        return {"summary": summary, "results": results, "base_url": base_url, "cases": cases,
+                "status": stats["execution_status"], "counts": stats}
 
     # ---------------- 用例生成 ----------------
     def _generate_cases(self, endpoints: list[dict], plan: TestPlan, requirement: str,
-                        rag_context: str = "", base_url: str | None = None) -> list[dict]:
+                        rag_context: str = "", base_url: str | None = None,
+                        max_cases: int = 0) -> list[dict]:
         system = (Path(__file__).parent.parent / "prompts" / "api_tester.md").read_text(encoding="utf-8")
         user_base = (
             f"api_case 任务：为以下接口生成测试用例\n"
@@ -182,7 +208,7 @@ class APITester:
             c.setdefault("confidence", 1.0)
             c.setdefault("source_ref", "")
             c["verification"] = verify_api_case(c, endpoint_map, base_url)
-        return cleaned
+        return cleaned[:max_cases] if max_cases and max_cases > 0 else cleaned
 
     def _ask_llm(self, system: str, user: str) -> tuple[list[dict], list[str]]:
         """首轮 LLM 生成；异常时按既有行为返回空用例（不产错误，避免无意义回灌）。"""
@@ -269,10 +295,14 @@ class APITester:
     def _render_pytest(cases: list[dict], base_url: str) -> str:
         lines = [
             '"""AI 生成的 API 测试用例（pytest 风格）—— 请勿手改，重新生成会覆盖。"""',
+            "import os",
+            "import json",
             "import requests",
             "import pytest",
             "",
-            f'BASE_URL = "{base_url}"',
+            f'BASE_URL = os.environ.get("AI_TEST_BASE_URL") or {json.dumps(base_url)}',
+            "HEADERS = json.loads(os.environ.get('AI_TEST_HTTP_HEADERS', '{}'))",
+            "VARIABLES = json.loads(os.environ.get('AI_TEST_VARIABLES', '{}'))",
             "",
         ]
         for i, c in enumerate(cases):
@@ -283,7 +313,10 @@ class APITester:
             path = _render_path(c["path"], c.get("params", {}))
             lines.append(f"    resp = requests.{c['method'].lower()}(")
             lines.append(f'        f"{{BASE_URL}}{path}",')
-            if c["method"] in ("POST", "PUT") and c.get("params"):
+            lines.append("        headers=HEADERS,")
+            if c["method"] in ("GET", "DELETE") and c.get("params"):
+                lines.append(f"        params={json.dumps(c['params'], ensure_ascii=False)},")
+            if c["method"] in ("POST", "PUT", "PATCH") and c.get("params"):
                 lines.append(f"        json={json.dumps(c['params'], ensure_ascii=False)},")
             lines.append("        timeout=10,")
             lines.append("    )")
@@ -294,11 +327,12 @@ class APITester:
         return "\n".join(lines)
 
     # ---------------- 执行 ----------------
-    def _execute(self, code: str, base_url: str, task_id: str) -> list[dict]:
+    def _execute(self, code: str, base_url: str, task_id: str,
+                 runtime_env: dict | None = None) -> list[dict]:
         if not self._probe(base_url):
             return [{
-                "name": "环境检查", "status": "error",
-                "error": f"被测服务不可达: {base_url}（请先启动 python -m uvicorn examples.demo_api:app --port 8100）",
+                "name": "环境检查", "status": "error", "category": "environment_unreachable",
+                "error": f"被测服务不可达: {base_url}（请检查 base_url、网络与鉴权；demo 可启动 python -m uvicorn examples.demo_api:app --port 8100）",
             }]
         # 落盘临时 pytest 文件并执行
         tmp_dir = self.artifacts.run_dir / "api_tester" if self.artifacts else Path("/tmp")
@@ -306,11 +340,37 @@ class APITester:
         py_file = tmp_dir / f"run_{task_id[-6:]}.py"
         py_file.write_text(code, encoding="utf-8")
         xml_file = tmp_dir / f"junit_{task_id[-6:]}.xml"
-        cmd = ["python3", "-m", "pytest", str(py_file), f"--junitxml={xml_file}", "-q", "--tb=no", "-p", "no:cacheprovider"]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        import os
+        import signal
+
+        cmd = [sys.executable, "-m", "pytest", str(py_file), f"--junitxml={xml_file}", "-q", "--tb=no", "-p", "no:cacheprovider"]
+        env = dict(os.environ)
+        runtime_env = runtime_env or {}
+        env["AI_TEST_BASE_URL"] = base_url
+        # 密钥/变量仅通过子进程环境传递，不写入 pytest 源码或产物。
+        env["AI_TEST_HTTP_HEADERS"] = json.dumps(runtime_env.get("headers") or {}, ensure_ascii=False)
+        env["AI_TEST_VARIABLES"] = json.dumps(runtime_env.get("variables") or {}, ensure_ascii=False)
+        env["AI_TEST_HTTP_TIMEOUT"] = env.get("AI_TEST_HTTP_TIMEOUT", "10")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, env=env, start_new_session=True)
+        try:
+            stdout, _ = proc.communicate(timeout=int(os.environ.get("AI_TEST_PYTEST_TIMEOUT", "120")))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            stdout, _ = proc.communicate(timeout=10)
+            return [{"name": "pytest_run", "status": "timeout", "category": "execution_timeout",
+                     "error": f"pytest 超过 {env['AI_TEST_PYTEST_TIMEOUT']}s，进程组已终止；输出：{stdout[-400:]}"}]
         results = self._parse_junit(xml_file)
+        if proc.returncode >= 2:
+            results.append({"name": "pytest_run", "status": "error", "category": "pytest_internal_error",
+                            "error": f"pytest 退出码 {proc.returncode}（内部/收集错误），需检查生成代码与依赖"})
         if not results:  # junit 没生成（如 pytest 崩溃），回退到 stdout 摘要
-            results = [{"name": "pytest_run", "status": "error", "error": proc.stdout[-500:] or proc.stderr[-500:]}]
+            from web.execution import sanitize_error
+            results = [{"name": "pytest_run", "status": "error", "category": "pytest_crash",
+                        "error": sanitize_error(stdout[-800:] or f"pytest exit={proc.returncode}，未生成 JUnit")}]
         return results
 
     @staticmethod
@@ -318,8 +378,9 @@ class APITester:
         import requests
 
         try:
-            r = requests.get(f"{base_url}/healthz", timeout=3)
-            return r.status_code < 500
+            requests.get(f"{base_url}/healthz", timeout=3)
+            # 能收到任意 HTTP 响应即说明主机可达；healthz 404/401 不代表业务接口不可执行。
+            return True
         except Exception:  # noqa: BLE001
             return False
 
@@ -332,9 +393,17 @@ class APITester:
         for tc in tree.iter("testcase"):
             duration = float(tc.get("time", "0")) * 1000
             failure = tc.find("failure")
+            error = tc.find("error")
+            skipped = tc.find("skipped")
             if failure is not None:
                 results.append({"name": tc.get("name", ""), "status": "failed",
                                 "duration_ms": duration, "error": (failure.get("message") or failure.text or "")[:500]})
+            elif error is not None:
+                results.append({"name": tc.get("name", ""), "status": "error", "category": "test_error",
+                                "duration_ms": duration, "error": (error.get("message") or error.text or "")[:500]})
+            elif skipped is not None:
+                results.append({"name": tc.get("name", ""), "status": "skipped",
+                                "duration_ms": duration, "error": (skipped.get("message") or "用例被跳过")[:300]})
             else:
                 results.append({"name": tc.get("name", ""), "status": "passed", "duration_ms": duration})
         return results

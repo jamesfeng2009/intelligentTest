@@ -122,8 +122,33 @@ def hermes_tool(name: str, description: str, parameters: dict, risk_level: str =
     return _deco
 
 
+def _user(ctx: dict) -> dict:
+    from web.routers.auth import DEMO_USERS
+    username = str(ctx.get("user_id") or "")
+    role = str(ctx.get("role") or DEMO_USERS.get(username, ("", "viewer"))[1])
+    return {"username": username, "role": role}
+
+
+def _authorized_pid(ctx: dict, args: dict, *, write: bool = False) -> int | None:
+    """LLM 提供的 project_id 不能覆盖会话边界；必须重新校验成员权限。"""
+    from web.api_assets import can_access_project
+    pid = int(ctx.get("project_id") or ctx.get("project_default") or 0)
+    requested = int(args.get("project_id") or 0)
+    user = _user(ctx)
+    if user.get("role") == "admin" and requested:
+        pid = requested
+    elif requested and pid and requested != pid:
+        return None
+    if not pid:
+        return None
+    project = ctx["db"].get(m.Project, pid)
+    if project is None or not can_access_project(ctx["db"], project, user=user, write=write):
+        return None
+    return pid
+
+
 def _proj_id(ctx: dict, args: dict) -> int | None:
-    return int(args.get("project_id") or ctx.get("project_id") or ctx.get("project_default") or 0) or None
+    return _authorized_pid(ctx, args, write=False)
 
 
 # ======================================================================================
@@ -191,6 +216,8 @@ async def _query_test_cases(ctx: dict, args: dict) -> dict:
 async def _search_knowledge(ctx: dict, args: dict) -> dict:
     db: Session = ctx["db"]
     pid = _proj_id(ctx, args)
+    if not pid:
+        return {"error": "project_forbidden", "message": "项目不可访问"}
     from knowledge.retriever import retrieve
     hits = await asyncio.to_thread(
         retrieve, db, pid, args.get("query", ""),
@@ -212,6 +239,8 @@ async def _search_knowledge(ctx: dict, args: dict) -> dict:
 async def _query_executions(ctx: dict, args: dict) -> dict:
     db: Session = ctx["db"]
     pid = _proj_id(ctx, args)
+    if not pid:
+        return {"error": "project_forbidden", "message": "项目不可访问"}
     q = db.query(m.AssetRun).filter_by(project_id=pid).order_by(m.AssetRun.id.desc())
     if args.get("status"):
         q = q.filter_by(status=args["status"])
@@ -231,14 +260,20 @@ async def _query_executions(ctx: dict, args: dict) -> dict:
 )
 async def _query_reports(ctx: dict, args: dict) -> dict:
     db: Session = ctx["db"]
+    if args.get("project_id") and not _proj_id(ctx, args):
+        return {"error": "forbidden", "message": "项目参数超出当前会话边界"}
     rid = int(args.get("run_id") or 0)
     run = db.get(m.AssetRun, rid) if rid else None
     if run is None:
         pid = _proj_id(ctx, args)
+        if not pid:
+            return {"error": "project_forbidden", "message": "项目不可访问"}
         row = db.query(m.AssetRun).filter_by(project_id=pid).order_by(m.AssetRun.id.desc()).first()
         if row is None:
             return {"error": "no_run", "message": "暂无执行记录"}
         run = row
+    if not _authorized_pid(ctx, {"project_id": run.project_id}):
+        return {"error": "forbidden", "message": "执行记录不属于当前可访问项目"}
     rcs = db.query(m.RootCause).filter_by(run_id=run.id).all()
     return {"run": {"id": run.id, "target_type": run.target_type, "status": run.status,
                     "total": run.total, "passed": run.passed, "failed": run.failed,
@@ -253,6 +288,8 @@ async def _query_reports(ctx: dict, args: dict) -> dict:
     {"type": "object", "properties": {"query": {"type": "string"}, "top_k": {"type": "integer", "default": 5}}},
 )
 async def _memory_recall(ctx: dict, args: dict) -> dict:
+    if not _authorized_pid(ctx, args):
+        return {"error": "project_forbidden", "memories": []}
     mm = MemoryManager(ctx["db"], ctx["user_id"], ctx.get("project_id"))
     hits = await asyncio.to_thread(mm.recall, args.get("query", ""), int(args.get("top_k", 5)))
     return {"memories": hits, "rendered": render_memory_prompt(hits)}
@@ -265,6 +302,8 @@ async def _memory_recall(ctx: dict, args: dict) -> dict:
         "priority": {"type": "integer", "default": 0}}},
 )
 async def _memory_store(ctx: dict, args: dict) -> dict:
+    if not _authorized_pid(ctx, args, write=True):
+        return {"error": "project_forbidden"}
     mm = MemoryManager(ctx["db"], ctx["user_id"], ctx.get("project_id"))
     return await asyncio.to_thread(mm.store, args.get("topic", ""), args.get("content", ""),
                                   int(args.get("priority", 0)), "agent")
@@ -280,14 +319,20 @@ async def _review_testcase(ctx: dict, args: dict) -> dict:
     from .skills.testcase_reviewer import review_cases
     db: Session = ctx["db"]
     pid = _proj_id(ctx, args)
-    # 先取用例
+    if not pid:
+        return {"error": "project_forbidden", "message": "项目不可访问"}
+    # 先取用例；显式 ID 也必须限定当前项目，不能按全局主键水合。
     cases: list[dict] = []
     if args.get("cases_ref") and args["cases_ref"] != "latest":
         ids = args["cases_ref"]
         if isinstance(ids, str):
             ids = [int(x) for x in ids.split(",") if x.isdigit()]
+        ids = [int(x) for x in ids]
+        rows = db.query(m.ApiCase).filter(m.ApiCase.project_id == pid,
+                                          m.ApiCase.id.in_(ids)).all() if ids else []
+        by_id = {x.id: x for x in rows}
         for i in ids:
-            c = db.get(m.ApiCase, i)
+            c = by_id.get(i)
             if c:
                 cases.append({"id": c.id, "title": c.name, "steps": c.steps,
                               "expected": c.description, "category": "functional"})
@@ -319,12 +364,18 @@ async def _run_suite(ctx: dict, args: dict) -> dict:
     db: Session = ctx["db"]
     ttype = args.get("target_type", "api_case")
     tid = int(args.get("target_id") or 0)
+    pid = _authorized_pid(ctx, args, write=True)
+    if not pid:
+        return {"error": "forbidden", "message": "当前项目无执行权限"}
+    target = db.get(m.ApiCase if ttype == "api_case" else m.UiSuite, tid) if tid else None
+    if target is None or target.project_id != pid:
+        return {"error": "not_found", "message": "目标不存在或不属于当前项目"}
 
     def _work() -> dict:
         if ttype == "api_case":
             evidence = _rc._do_api_run(db, tid)
             row = m.AssetRun(
-                project_id=_proj_id(ctx, args) or 0, target_type="api_case", target_id=tid,
+                project_id=pid, target_type="api_case", target_id=tid,
                 engine="api_flow", status=evidence["status"], total=evidence["total"],
                 passed=evidence["passed"], failed=evidence["failed"], steps=evidence["steps"],
                 summary=f"{evidence['passed']}/{evidence['total']} 通过",
@@ -337,7 +388,7 @@ async def _run_suite(ctx: dict, args: dict) -> dict:
         raise RuntimeError("ui_suite 路径由 engine 异步分支处理")
 
     if ttype == "ui_suite":
-        suite = db.get(m.UiSuite, tid)
+        suite = target
         if suite is None:
             return {"error": "not_found", "message": f"UI 套件 {tid} 不存在"}
         try:
@@ -366,6 +417,8 @@ async def _run_suite(ctx: dict, args: dict) -> dict:
     risk_level="write",
 )
 async def _create_defect(ctx: dict, args: dict) -> dict:
+    if not _authorized_pid(ctx, args, write=True):
+        return {"error": "forbidden", "message": "当前项目无写入权限"}
     mm = MemoryManager(ctx["db"], ctx["user_id"], ctx.get("project_id"))
     return await asyncio.to_thread(mm.defect_writeback, {
         "title": args.get("title", ""), "severity": args.get("severity", "P2"),

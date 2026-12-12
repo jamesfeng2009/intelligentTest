@@ -196,6 +196,7 @@ class PgVectorStore:
             SELECT chunk_id, 1 - (vector <=> CAST(:q AS vector)) AS score
             FROM vector_entries
             WHERE project_id = :project_id
+              AND vector_dims(vector) = vector_dims(CAST(:q AS vector))
               AND 1 - (vector <=> CAST(:q AS vector)) > 0.05
               AND 1 - (vector <=> CAST(:q AS vector)) <= 1
             """
@@ -208,6 +209,7 @@ class PgVectorStore:
                 FROM vector_entries
                 WHERE project_id = :project_id
                   AND doc_type = ANY(:doc_types)
+                  AND vector_dims(vector) = vector_dims(CAST(:q AS vector))
                   AND 1 - (vector <=> CAST(:q AS vector)) > 0.05
                   AND 1 - (vector <=> CAST(:q AS vector)) <= 1
                 """

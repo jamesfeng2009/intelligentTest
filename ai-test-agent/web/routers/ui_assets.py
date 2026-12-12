@@ -30,6 +30,8 @@ from sqlalchemy.orm import Session
 
 from ..db import get_session
 from .. import models as m
+from .. import api_assets
+from ..api_assets import get_owned, require_project
 from .auth import require_role
 
 router = APIRouter()
@@ -110,8 +112,7 @@ def _compute_ref_counts(db: Session, project_id: int) -> dict[int, int]:
 def list_pages(project_id: int, db: Session = Depends(get_session),
                user: dict = Depends(require_role("task", "r"))):
     """返回 parent_id 构成的树（children 递归嵌套）。parent_id=0 或父节点缺失视为根。"""
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    require_project(db, project_id, user=user)
     pages = db.query(m.UiPage).filter_by(project_id=project_id).order_by(
         m.UiPage.sort_order, m.UiPage.id).all()
     ids = {p.id for p in pages}
@@ -133,11 +134,14 @@ def list_pages(project_id: int, db: Session = Depends(get_session),
 @router.post("/ui-pages", status_code=201)
 def create_page(body: dict, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
-    project_id = int(body.get("project_id") or 0)
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    raw_project_id = body.get("project_id")
+    project_id = api_assets.parse_int(0 if raw_project_id in (None, "") else raw_project_id,
+                                      "project_id")
+    require_project(db, project_id, write=True, user=user)
     name = _normalize_str(body.get("name"), "页面名称", 128)
-    parent_id = int(body.get("parent_id") or 0)
+    raw_parent_id = body.get("parent_id")
+    parent_id = api_assets.parse_int(0 if raw_parent_id in (None, "") else raw_parent_id,
+                                     "parent_id")
     if parent_id:
         parent = db.get(m.UiPage, parent_id)
         if parent is None or parent.project_id != project_id:
@@ -145,7 +149,8 @@ def create_page(body: dict, db: Session = Depends(get_session),
     p = m.UiPage(
         project_id=project_id, parent_id=parent_id, name=name,
         url=str(body.get("url") or "").strip()[:512],
-        sort_order=int(body.get("sort_order") or 0),
+        sort_order=api_assets.parse_int(body["sort_order"], "sort_order")
+        if body.get("sort_order") not in (None, "") else 0,
     )
     db.add(p)
     db.commit()
@@ -156,17 +161,17 @@ def create_page(body: dict, db: Session = Depends(get_session),
 @router.put("/ui-pages/{page_id}")
 def update_page(page_id: int, body: dict, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
-    p = db.get(m.UiPage, page_id)
-    if p is None:
-        raise HTTPException(404, "页面不存在")
+    p = get_owned(db, m.UiPage, page_id, label="页面", write=True, user=user)
     if "name" in body:
         p.name = _normalize_str(body.get("name"), "页面名称", 128)
     if "url" in body:
         p.url = str(body.get("url") or "").strip()[:512]
     if "sort_order" in body:
-        p.sort_order = int(body.get("sort_order") or 0)
+        p.sort_order = api_assets.parse_int(
+            0 if body.get("sort_order") in (None, "") else body["sort_order"], "sort_order")
     if "parent_id" in body:
-        new_parent = int(body.get("parent_id") or 0)
+        new_parent = api_assets.parse_int(
+            0 if body.get("parent_id") in (None, "") else body["parent_id"], "parent_id")
         if new_parent == p.id:
             raise HTTPException(400, "不能把页面挂到自己下面")
         if new_parent:
@@ -183,9 +188,7 @@ def update_page(page_id: int, body: dict, db: Session = Depends(get_session),
 @router.delete("/ui-pages/{page_id}", status_code=204)
 def delete_page(page_id: int, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
-    p = db.get(m.UiPage, page_id)
-    if p is None:
-        raise HTTPException(404, "页面不存在")
+    p = get_owned(db, m.UiPage, page_id, label="页面", write=True, user=user)
     # 级联：子节点 parent_id 归 0（成为根），不删除子节点本身
     children = db.query(m.UiPage).filter_by(parent_id=page_id).all()
     for c in children:
@@ -233,8 +236,7 @@ def _validate_element_payload(body: dict, partial: bool = False) -> dict:
 def list_elements(project_id: int, page_id: int | None = None, q: str | None = None,
                   db: Session = Depends(get_session),
                   user: dict = Depends(require_role("task", "r"))):
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    require_project(db, project_id, user=user)
     query = db.query(m.UiElement).filter_by(project_id=project_id)
     if page_id is not None:
         query = query.filter(m.UiElement.page_id == page_id)  # 含 0（未归属）
@@ -266,11 +268,10 @@ def list_elements(project_id: int, page_id: int | None = None, q: str | None = N
 @router.post("/ui-elements", status_code=201)
 def create_element(body: dict, db: Session = Depends(get_session),
                    user: dict = Depends(require_role("task", "w"))):
-    project_id = int(body.get("project_id") or 0)
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    project_id = api_assets.body_int(body, "project_id")
+    require_project(db, project_id, write=True, user=user)
     fields = _validate_element_payload(body)
-    page_id = int(body.get("page_id") or 0)
+    page_id = api_assets.body_int(body, "page_id")
     if page_id:
         page = db.get(m.UiPage, page_id)
         if page is None or page.project_id != project_id:
@@ -285,13 +286,11 @@ def create_element(body: dict, db: Session = Depends(get_session),
 @router.put("/ui-elements/{element_id}")
 def update_element(element_id: int, body: dict, db: Session = Depends(get_session),
                    user: dict = Depends(require_role("task", "w"))):
-    e = db.get(m.UiElement, element_id)
-    if e is None:
-        raise HTTPException(404, "元素不存在")
+    e = get_owned(db, m.UiElement, element_id, label="元素", write=True, user=user)
     fields = _validate_element_payload(body, partial=True)
     # page_id 单独校验/赋值（不在通用 fields 内）
     if "page_id" in body:
-        new_pid = int(body.get("page_id") or 0)
+        new_pid = api_assets.body_int(body, "page_id")
         if new_pid:
             page = db.get(m.UiPage, new_pid)
             if page is None or page.project_id != e.project_id:
@@ -308,9 +307,7 @@ def update_element(element_id: int, body: dict, db: Session = Depends(get_sessio
 @router.delete("/ui-elements/{element_id}", status_code=204)
 def delete_element(element_id: int, db: Session = Depends(get_session),
                    user: dict = Depends(require_role("task", "w"))):
-    e = db.get(m.UiElement, element_id)
-    if e is None:
-        raise HTTPException(404, "元素不存在")
+    e = get_owned(db, m.UiElement, element_id, label="元素", write=True, user=user)
     db.delete(e)
     db.commit()
 
@@ -319,13 +316,12 @@ def delete_element(element_id: int, db: Session = Depends(get_session),
 def batch_import_elements(body: dict, db: Session = Depends(get_session),
                           user: dict = Depends(require_role("task", "w"))):
     """批量导入元素。body: {project_id, page_id?, items: [{name, element_type, locator_type, locator_value, ...}]}"""
-    project_id = int(body.get("project_id") or 0)
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    project_id = api_assets.body_int(body, "project_id")
+    require_project(db, project_id, write=True, user=user)
     items = body.get("items") or []
     if not isinstance(items, list) or not items:
         raise HTTPException(400, "items 不能为空")
-    default_page = int(body.get("page_id") or 0)
+    default_page = api_assets.body_int(body, "page_id")
     created = 0
     skipped = 0
     for raw in items:
@@ -338,6 +334,10 @@ def batch_import_elements(body: dict, db: Session = Depends(get_session),
             skipped += 1
             continue
         page_id = int(raw.get("page_id") or default_page)
+        if page_id and db.query(m.UiPage.id).filter_by(
+                id=page_id, project_id=project_id).first() is None:
+            skipped += 1
+            continue
         e = m.UiElement(project_id=project_id, page_id=page_id, **fields)
         db.add(e)
         created += 1
@@ -414,9 +414,7 @@ def validate_element(element_id: int, db: Session = Depends(get_session),
 
     ui_service 不可达时优雅降级：返回 {ok:false, degraded:true, reason:...}，不抛 500。
     """
-    e = db.get(m.UiElement, element_id)
-    if e is None:
-        raise HTTPException(404, "元素不存在")
+    e = get_owned(db, m.UiElement, element_id, label="元素", write=True, user=user)
 
     # base_url 来自所属页面
     base_url = ""

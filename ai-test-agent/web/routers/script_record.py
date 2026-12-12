@@ -30,6 +30,8 @@ from ..db import SessionLocal, get_session
 from .. import uiengine
 from .. import script_checkup
 from .. import storage_crypto
+from .. import api_assets
+from ..api_assets import accessible_project_ids, can_access_project, get_owned, require_project
 from ..playwright_runner import run_script
 from . import auth
 
@@ -129,6 +131,8 @@ _URL_RE = re.compile(r"""page\.goto\(\s*['"](?P<u>https?://[^'"]+)['"]|goto\(\s*
 
 def _detect_start_url(code: str) -> str:
     m = _URL_RE.search(code or "")
+    if not m:
+        return ""
     return (m.group("u") or m.group("u2") or "").strip()
 
 
@@ -158,9 +162,8 @@ def _hash_content(content: str) -> str:
 @router.post("/scripts/import", status_code=201)
 def import_script(body: dict = Body(...), db: Session = Depends(get_session),
                   user: dict = Depends(auth.require_role("task", "w"))):
-    project_id = int(body.get("project_id") or 0)
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    project_id = api_assets.body_int(body, "project_id")
+    require_project(db, project_id, write=True, user=user)
     name = str(body.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "脚本名称必填")
@@ -225,18 +228,20 @@ def import_script(body: dict = Body(...), db: Session = Depends(get_session),
 @router.get("/scripts")
 def list_scripts(project_id: int | None = None, db: Session = Depends(get_session),
                  user: dict = Depends(auth.require_role("task", "r"))):
-    q = db.query(m.UiScript).order_by(m.UiScript.id.desc())
-    if project_id:
-        q = q.filter_by(project_id=project_id)
+    if project_id is not None:
+        require_project(db, project_id, user=user)
+        q = db.query(m.UiScript).filter_by(project_id=project_id)
+    else:
+        allowed = accessible_project_ids(db, user)
+        q = db.query(m.UiScript).filter(m.UiScript.project_id.in_(allowed or [-1]))
+    q = q.order_by(m.UiScript.id.desc())
     return [_script_dict(s) for s in q.limit(300).all()]
 
 
 @router.get("/scripts/{script_id}")
 def get_script(script_id: int, db: Session = Depends(get_session),
                user: dict = Depends(auth.require_role("task", "r"))):
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
+    s = get_owned(db, m.UiScript, script_id, label="脚本", user=user)
     d = _script_dict(s)
     d["raw_content"] = s.raw_content
     d["normalized_content"] = s.normalized_content
@@ -246,9 +251,7 @@ def get_script(script_id: int, db: Session = Depends(get_session),
 @router.post("/scripts/{script_id}/checkup")
 def run_checkup(script_id: int, db: Session = Depends(get_session),
                 user: dict = Depends(auth.require_role("task", "w"))):
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
+    s = get_owned(db, m.UiScript, script_id, label="脚本", write=True, user=user)
     rep = script_checkup.checkup_script(s.normalized_content or s.raw_content, s.language)
     # 存最近一次体检（含 score）
     s.checkup = [rep]
@@ -260,19 +263,26 @@ def run_checkup(script_id: int, db: Session = Depends(get_session),
 
 
 # ================================================================ P0-4/P0-5 回放 + 实时日志
-_RUN_HUB: dict[int, dict] = {}
+_RUN_HUB: dict[str, dict] = {}
 _HUB_LOCK = threading.Lock()
 
 
-def _hub_append(run_id: int, line: str) -> None:
+def _hub_key(run_id: int | str) -> str:
+    # 旧式整数 key 与新 UUID stream key 隔离，防止 SQLite 自增 ID 复用串流。
+    return run_id if isinstance(run_id, str) and run_id else f"legacy:{run_id}"
+
+
+def _hub_append(run_id: int | str, line: str) -> None:
+    key = _hub_key(run_id)
     with _HUB_LOCK:
-        e = _RUN_HUB.setdefault(run_id, {"lines": [], "done": False, "final": None})
+        e = _RUN_HUB.setdefault(key, {"lines": [], "done": False, "final": None})
         e["lines"].append(line)
 
 
-def _hub_mark_done(run_id: int, final: dict) -> None:
+def _hub_mark_done(run_id: int | str, final: dict) -> None:
+    key = _hub_key(run_id)
     with _HUB_LOCK:
-        e = _RUN_HUB.setdefault(run_id, {"lines": [], "done": False, "final": None})
+        e = _RUN_HUB.setdefault(key, {"lines": [], "done": False, "final": None})
         e["done"] = True
         e["final"] = final
 
@@ -302,8 +312,9 @@ def _background_run(run_id: int, script_id: int, headless: bool,
     try:
         run = db.get(m.UiScriptRun, run_id)
         script = db.get(m.UiScript, script_id)
+        stream_key = run.stream_key if run is not None else ""
         if script is None or run is None:
-            _hub_mark_done(run_id, {"status": "error", "error": "run/script 不存在"})
+            _hub_mark_done(stream_key or run_id, {"status": "error", "error": "run/script 不存在"})
             return
         code = script.normalized_content or script.raw_content
         ss_path = _resolve_storage_tmp(db, storage_state_id)
@@ -312,7 +323,7 @@ def _background_run(run_id: int, script_id: int, headless: bool,
                 code=code, language=script.language, base_url=script.start_url or "",
                 headless=headless, timeout=int(os.environ.get("AI_TEST_SCRIPT_TIMEOUT", "120")),
                 storage_state_path=ss_path,
-                on_log=lambda line: _hub_append(run_id, line),
+                on_log=lambda line: _hub_append(stream_key or run_id, line),
             )
         except Exception as e:  # noqa: BLE001
             result = {"status": "error", "exit_code": 1, "logs": [f"runner 异常: {e}"],
@@ -331,7 +342,7 @@ def _background_run(run_id: int, script_id: int, headless: bool,
 
         final = {**result, "run_id": run_id, "script_id": script_id,
                  "version": script.version}
-        _hub_mark_done(run_id, final)
+        _hub_mark_done(stream_key or run_id, final)
     finally:
         # 登录态临时文件用完即删
         if ss_path:
@@ -347,14 +358,16 @@ def run_script_endpoint(script_id: int, body: dict = Body(default={}),
                         db: Session = Depends(get_session),
                         user: dict = Depends(auth.require_role("task", "w"))):
     """触发回放：立即返回 run_id，后台执行；前端用 WS / 轮询取实时日志与终态。"""
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
-    headless = bool(body.get("headless", True))
+    s = get_owned(db, m.UiScript, script_id, label="脚本", write=True, user=user)
     storage_state_id = body.get("storage_state_id") or None
+    if storage_state_id:
+        get_owned(db, m.UiStorageState, int(storage_state_id), s.project_id,
+                  "登录态", write=True, user=user)
+    headless = bool(body.get("headless", True))
     trigger_type = str(body.get("trigger_type") or "manual")
     run = m.UiScriptRun(
-        script_id=script_id, version=s.version, engine="playwright",
+        script_id=script_id, stream_key=__import__("uuid").uuid4().hex,
+        version=s.version, engine="playwright",
         browser=str(body.get("browser") or "chromium"), headless=headless,
         executor_type="local", status="running",
         trigger_type=trigger_type,
@@ -381,6 +394,7 @@ def get_run(run_id: int, db: Session = Depends(get_session),
     r = db.get(m.UiScriptRun, run_id)
     if r is None:
         raise HTTPException(404, "运行记录不存在")
+    get_owned(db, m.UiScript, r.script_id, label="脚本", user=user)
     return _run_dict(r)
 
 
@@ -393,7 +407,19 @@ async def stream_script_run(websocket: WebSocket):
         await websocket.close(code=4401)
         return
     await websocket.accept()
-    run_id = int(websocket.path_params.get("run_id") or 0)
+    try:
+        run_id = api_assets.parse_int(websocket.path_params.get("run_id") or 0, "run_id", minimum=1)
+    except HTTPException:
+        await websocket.close(code=4400)
+        return
+    with SessionLocal() as db:
+        run = db.get(m.UiScriptRun, run_id)
+        script = db.get(m.UiScript, run.script_id) if run else None
+        if script is None or not can_access_project(db, db.get(m.Project, script.project_id),
+                                                   user, write=False):
+            await websocket.close(code=4404)
+            return
+        stream_key = run.stream_key or ""
 
     async def _hb(stop: asyncio.Event):
         while not stop.is_set():
@@ -410,8 +436,20 @@ async def stream_script_run(websocket: WebSocket):
     seen = 0
     try:
         while True:
+            if not stream_key:
+                # 历史无 UUID 的运行不接入进程内 legacy hub，避免 ID 复用串日志；
+                # 只从已授权的当前 DB 行读取终态。
+                with SessionLocal() as db:
+                    current = db.get(m.UiScriptRun, run_id)
+                    final = _run_dict(current) if current else None
+                    terminal = bool(current and current.status not in {"pending", "running"})
+                if terminal:
+                    await websocket.send_json({"type": "done", "final": final})
+                    break
+                await asyncio.sleep(0.5)
+                continue
             with _HUB_LOCK:
-                e = dict(_RUN_HUB.get(run_id, {"lines": [], "done": False, "final": None}))
+                e = dict(_RUN_HUB.get(stream_key, {"lines": [], "done": False, "final": None}))
             lines = e["lines"]
             while seen < len(lines):
                 await websocket.send_json({"type": "log", "line": lines[seen]})
@@ -436,9 +474,7 @@ async def stream_script_run(websocket: WebSocket):
 @router.get("/scripts/{script_id}/runs")
 def list_script_runs(script_id: int, db: Session = Depends(get_session),
                       user: dict = Depends(auth.require_role("task", "r"))):
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
+    s = get_owned(db, m.UiScript, script_id, label="脚本", user=user)
     rows = (db.query(m.UiScriptRun).filter_by(script_id=script_id)
             .order_by(m.UiScriptRun.id.desc()).limit(100).all())
     return [_run_dict(r) for r in rows]
@@ -452,6 +488,7 @@ def run_rootcause(run_id: int, db: Session = Depends(get_session),
     r = db.get(m.UiScriptRun, run_id)
     if r is None:
         raise HTTPException(404, "运行记录不存在")
+    get_owned(db, m.UiScript, r.script_id, label="脚本", user=user)
     if r.status not in ("failed", "error"):
         return {"run_id": run_id, "status": r.status, "rootcause": None,
                 "message": "该运行未失败，无需根因分析"}
@@ -476,9 +513,7 @@ def renovate_script(script_id: int, body: dict = Body(default={}),
                     user: dict = Depends(auth.require_role("task", "w"))):
     """输入 raw + 体检报告，输出修复后脚本 + 结构化 diff（本版为确定性 mock）。
     不静默覆盖：前端 diff 预览确认后才另存新 version。"""
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
+    s = get_owned(db, m.UiScript, script_id, label="脚本", write=True, user=user)
     src = s.normalized_content or s.raw_content
     rep = script_checkup.checkup_script(src, s.language)
 
@@ -521,9 +556,7 @@ def renovate_confirm(script_id: int, body: dict = Body(...),
                      db: Session = Depends(get_session),
                      user: dict = Depends(auth.require_role("task", "w"))):
     """确认精装修：把 proposed_content 存为新 version（不覆盖旧版）。"""
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
+    s = get_owned(db, m.UiScript, script_id, label="脚本", write=True, user=user)
     proposed = str(body.get("proposed_content") or "")
     if not proposed.strip():
         raise HTTPException(400, "proposed_content 为空")
@@ -549,9 +582,7 @@ def convert_to_case(script_id: int, body: dict = Body(default={}),
                     db: Session = Depends(get_session),
                     user: dict = Depends(auth.require_role("task", "w"))):
     """normalize_codegen_to_steps → ui_cases；定位器去重沉淀进 ui_elements（按 start_url 归类）。"""
-    s = db.get(m.UiScript, script_id)
-    if s is None:
-        raise HTTPException(404, "脚本不存在")
+    s = get_owned(db, m.UiScript, script_id, label="脚本", write=True, user=user)
     steps = uiengine.normalize_codegen_to_steps(s.normalized_content or s.raw_content)
     if not steps:
         raise HTTPException(400, "未能从脚本识别出可执行步骤")
@@ -625,18 +656,21 @@ def _storage_state_dict(x: m.UiStorageState) -> dict:
 @router.get("/storage-states")
 def list_storage_states(project_id: int | None = None, db: Session = Depends(get_session),
                         user: dict = Depends(auth.require_role("task", "r"))):
-    q = db.query(m.UiStorageState).order_by(m.UiStorageState.id.desc())
-    if project_id:
-        q = q.filter_by(project_id=project_id)
+    if project_id is not None:
+        require_project(db, project_id, user=user)
+        q = db.query(m.UiStorageState).filter_by(project_id=project_id)
+    else:
+        allowed = accessible_project_ids(db, user)
+        q = db.query(m.UiStorageState).filter(m.UiStorageState.project_id.in_(allowed or [-1]))
+    q = q.order_by(m.UiStorageState.id.desc())
     return [_storage_state_dict(x) for x in q.limit(200).all()]
 
 
 @router.post("/storage-states", status_code=201)
 def upload_storage_state(body: dict = Body(...), db: Session = Depends(get_session),
                          user: dict = Depends(auth.require_role("task", "w"))):
-    project_id = int(body.get("project_id") or 0)
-    if db.get(m.Project, project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    project_id = api_assets.body_int(body, "project_id")
+    require_project(db, project_id, write=True, user=user)
     name = str(body.get("name") or "").strip()
     if not name:
         raise HTTPException(400, "登录态名称必填")
@@ -658,8 +692,6 @@ def upload_storage_state(body: dict = Body(...), db: Session = Depends(get_sessi
 @router.delete("/storage-states/{ss_id}", status_code=204)
 def delete_storage_state(ss_id: int, db: Session = Depends(get_session),
                          user: dict = Depends(auth.require_role("task", "w"))):
-    x = db.get(m.UiStorageState, ss_id)
-    if x is None:
-        raise HTTPException(404, "登录态不存在")
+    x = get_owned(db, m.UiStorageState, ss_id, label="登录态", write=True, user=user)
     db.delete(x)
     db.commit()

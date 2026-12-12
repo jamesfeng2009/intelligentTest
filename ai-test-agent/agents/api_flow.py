@@ -57,6 +57,11 @@ _FORBIDDEN_NAMES = {
 class SandboxError(Exception):
     """沙箱安全限制或运行错误。"""
 
+    def __init__(self, message: str, touched_values: list | None = None):
+        super().__init__(message)
+        # 异常前生成/修改的值可能已用于 URL 或错误消息，必须交给证据脱敏。
+        self.touched_values = list(touched_values or [])
+
 
 def _check_allowed(node: ast.AST) -> None:
     """递归校验 AST，拒绝一切非白名单节点（尤其 Attribute / Import）。"""
@@ -125,13 +130,14 @@ def _check_statements(tree: ast.AST) -> None:
             raise SandboxError(f"不允许的语法节点: {type(node).__name__}")
 
 
-def run_sandbox_script(src: str, ctx: dict | None = None) -> dict:
+def run_sandbox_script(src: str, ctx: dict | None = None, timeout: float = 2.0) -> dict:
     """执行受限 Python 脚本子集。
 
     ctx 为变量字典（会被原地修改）。提供 log(msg) / set_variable(k, v)。
-    返回 {"logs": [...], "variables": {...}}。
+    返回 {"logs": [...], "variables": {...}}。超时抛出 SandboxTimeout；
+    使用当前线程 trace 截止时间，确保 while True 也能退出且不留下后台线程。
     """
-    result = {"logs": [], "variables": {}}
+    result = {"logs": [], "variables": {}, "touched_values": []}
     if not src or not str(src).strip():
         return result
     ctx = ctx if ctx is not None else {}
@@ -139,9 +145,12 @@ def run_sandbox_script(src: str, ctx: dict | None = None) -> dict:
     def log(msg: Any) -> None:
         result["logs"].append(str(msg))
 
+    explicit_touched: list[Any] = []
+
     def set_variable(key: str, value: Any) -> None:
         ctx[str(key)] = value
         result["variables"][str(key)] = value
+        explicit_touched.append(value)
 
     try:
         tree = ast.parse(str(src), mode="exec")
@@ -159,12 +168,99 @@ def run_sandbox_script(src: str, ctx: dict | None = None) -> dict:
     glb = {"__builtins__": {}}
     glb.update(env)
     glb.update(ctx)
+    import sys
+
+    class SandboxTimeout(TimeoutError):
+        pass
+
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    compiled = compile(tree, "<sandbox>", "exec")
+    baseline_values: set[str] = set()
+    touched_values: set[Any] = set()
+
+    def _baseline(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                _baseline(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _baseline(item)
+        elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            baseline_values.add(str(value))
+
+    def _record_touched(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                _record_touched(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _record_touched(item)
+        elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            if value not in (None, "") and str(value) not in baseline_values:
+                touched_values.add(value)
+
+    _baseline(ctx)
+
+    def _error_values(exc: BaseException) -> list[Any]:
+        """提取实际出现在异常文本中的变量值/直接字面量。"""
+        message = str(exc)
+        found: list[Any] = []
+        seen: set[str] = set()
+
+        def add(value: Any) -> None:
+            if isinstance(value, dict):
+                for item in value.values():
+                    add(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    add(item)
+            elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                text = str(value)
+                if text and text in message and text not in seen:
+                    seen.add(text)
+                    found.append(value)
+
+        add(ctx)
+        try:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant):
+                    add(node.value)
+        except Exception:
+            pass
+        return found
+
+    def _trace(frame, event, arg):
+        if time.monotonic() > deadline:
+            raise SandboxTimeout("脚本执行超时")
+        # 在每行执行前记录相对初始上下文新出现的值；即使下一行清空变量，
+        # 已用于 URL/日志的运行期值仍可在执行结束后纳入脱敏集合。
+        if event == "line" and frame.f_code is compiled:
+            try:
+                for value in ctx.values():
+                    _record_touched(value)
+            except Exception:
+                pass
+        return _trace
+
+    previous = sys.gettrace()
     try:
-        exec(compile(tree, "<sandbox>", "exec"), glb, ctx)  # noqa: S102
-    except SandboxError:
+        sys.settrace(_trace)
+        exec(compiled, glb, ctx)  # noqa: S102
+    except SandboxTimeout as e:
+        err = TimeoutError(f"脚本执行超过 {timeout:g}s")
+        err.touched_values = list(touched_values) + explicit_touched
+        raise err from e
+    except SandboxError as e:
+        e.touched_values = (list(touched_values) + explicit_touched +
+                            _error_values(e))
         raise
     except Exception as e:  # 运行期错误（如除零、KeyError）向上抛
-        raise SandboxError(f"脚本运行错误: {e}") from e
+        raise SandboxError(f"脚本运行错误: {e}",
+                           list(touched_values) + explicit_touched +
+                           _error_values(e)) from e
+    finally:
+        sys.settrace(previous)
+    result["touched_values"] = list(touched_values) + explicit_touched
     return result
 
 
@@ -499,7 +595,7 @@ def _cmp_word(comparator: str) -> str:
 def build_request(endpoint: dict, context: dict, env: dict | None = None) -> dict:
     """根据端点定义 + 环境 + 变量，构建渲染后的请求。"""
     env = env or {}
-    base_url = render_value(endpoint.get("base_url") or env.get("base_url") or "", context)
+    base_url = render_value(endpoint.get("_node_base_url") or env.get("base_url") or endpoint.get("base_url") or "", context)
     path = render_value(endpoint.get("path") or "", context)
     url = f"{base_url.rstrip('/')}/{path.lstrip('/')}" if base_url and path else (path or base_url)
 
@@ -526,10 +622,20 @@ def build_request(endpoint: dict, context: dict, env: dict | None = None) -> dic
     }
 
 
+class RequestPolicyBlocked(Exception):
+    """请求在发送前被环境/清理策略拒绝；不得作为普通断言失败或环境故障。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.reason_code = code
+
+
 def default_sender(req: dict, timeout: int = 15) -> dict:
     """真实 HTTP 发送（requests）。可被测试 monkeypatch 替换。"""
     import requests  # 延迟导入
 
+    timeout = float(req.get("_timeout", timeout) or timeout)
     kwargs: dict[str, Any] = {"headers": req.get("headers"), "params": req.get("params"), "timeout": timeout}
     if req.get("body") is not None and req["method"] not in ("GET", "HEAD"):
         if isinstance(req["body"], (dict, list)):
@@ -570,22 +676,71 @@ def _exec_request_node(node: dict, state: dict, endpoints_by_id: dict,
                "pre_script", "post_script", "assertions", "extractors", "protocol")}
     ep_def = dict(ep or {})
     ep_def.update(inline)
+    ep_def["_node_base_url"] = node.get("base_url") or ""
+    if "query" in node and "params" not in node:
+        ep_def["params"] = node.get("query")
+    if "json" in node and "body" not in node:
+        ep_def["body"] = node.get("json")
 
     # ---- WebSocket 分支 ----
     if (ep_def.get("protocol") or "http").lower() == "ws":
         return _exec_ws_node(node, state, ep_def, ws_sender or default_ws_sender)
 
     logs: list[str] = []
-    # 前置脚本
+    script_timeout = float((state.get("env") or {}).get("script_timeout") or 2.0)
+    deadline = state.get("deadline")
+    if deadline is not None:
+        script_timeout = min(script_timeout, max(0.05, deadline - time.monotonic()))
+    # 前置脚本超时必须形成 timeout 步骤，不能逃逸导致锁/报告悬挂。
     pre = node.get("pre_script") or ep_def.get("pre_script") or ""
     if pre:
-        sr = run_sandbox_script(pre, ctx)
-        logs.extend(sr["logs"])
-        ctx.update(sr["variables"])
+        try:
+            sr = run_sandbox_script(pre, ctx, timeout=script_timeout)
+            logs.extend(sr["logs"])
+            ctx.update(sr["variables"])
+            state.setdefault("runtime_touched", []).extend(sr.get("touched_values") or [])
+        except TimeoutError as exc:
+            state.setdefault("runtime_touched", []).extend(getattr(exc, "touched_values", []) or [])
+            return {"name": name, "type": "request", "status": "timeout",
+                    "category": "pre_script_timeout", "error": str(exc), "logs": logs,
+                    "duration_ms": int((time.time() - t0) * 1000)}
+        except SandboxError as exc:
+            state.setdefault("runtime_touched", []).extend(exc.touched_values or [])
+            # 计数与 aborted 由 _exec_nodes 统一处理，避免双重 failed/total。
+            return {"name": name, "type": "request", "status": "failed",
+                    "category": "pre_script_error", "error": str(exc), "logs": logs,
+                    "duration_ms": int((time.time() - t0) * 1000)}
 
     req = build_request(ep_def, ctx, state.get("env") or {})
+    req["_policy_step"] = {"name": name, "method": req["method"], "path": ep_def.get("path") or "",
+                           "auth_setup": bool(node.get("auth_setup") or ep_def.get("auth_setup")),
+                           "cleanup": node.get("cleanup") or ep_def.get("cleanup"),
+                           "resource": node.get("resource") or ep_def.get("resource"),
+                           "resource_plan": state.get("resource_plan") or {},
+                           "resource_id": node.get("resource_id") or ep_def.get("resource_id"),
+                           "allow_non_resource_delete": node.get("allow_non_resource_delete")}
+    unresolved = sorted(set(re.findall(r"\{\{\s*([\w.]+)\s*\}\}", json.dumps(
+        {"url": req["url"], "headers": req["headers"], "params": req["params"], "body": req["body"]},
+        ensure_ascii=False, default=str))))
+    if unresolved:
+        step_rec = {"name": name, "type": "request", "status": "blocked",
+                    "error": f"缺少运行变量: {', '.join(unresolved)}；请配置前置提取或套件变量",
+                    "category": "missing_variable", "duration_ms": 0, "logs": logs}
+        # blocked 计数/中止同样由 _exec_nodes 统一执行。
+        return step_rec
     step_rec: dict = {"name": name, "type": "request", "status": "running",
                       "request": {"method": req["method"], "url": req["url"]}, "logs": logs}
+    if node.get("timeout") or (state.get("env") or {}).get("request_timeout"):
+        req["_timeout"] = node.get("timeout") or state["env"].get("request_timeout")
+    deadline = state.get("deadline")
+    if deadline is not None:
+        remaining = max(0.05, deadline - time.monotonic())
+        req["_timeout"] = min(float(req.get("_timeout") or remaining), remaining)
+    auth_ref = node.get("auth_ref") or ep_def.get("auth_ref")
+    if auth_ref and state.get("auth_headers_by_ref"):
+        auth_headers = state["auth_headers_by_ref"].get(int(auth_ref)) or {}
+        # 显式请求/endpoint Header 优先于服务端鉴权注入。
+        req["headers"] = {**auth_headers, **(req.get("headers") or {})}
     try:
         send_t0 = time.time()
         resp = sender(req)
@@ -606,22 +761,97 @@ def _exec_request_node(node: dict, state: dict, endpoints_by_id: dict,
         # 后置脚本
         post = node.get("post_script") or ep_def.get("post_script") or ""
         if post:
-            pr = run_sandbox_script(post, ctx)
-            logs.extend(pr["logs"])
-            ctx.update(pr["variables"])
+            try:
+                pr = run_sandbox_script(post, ctx, timeout=script_timeout)
+                logs.extend(pr["logs"])
+                ctx.update(pr["variables"])
+                state.setdefault("runtime_touched", []).extend(pr.get("touched_values") or [])
+            except TimeoutError as exc:
+                state.setdefault("runtime_touched", []).extend(getattr(exc, "touched_values", []) or [])
+                failed = failed + [{"target": "post_script", "passed": False,
+                                     "message": f"后置脚本超时: {exc}"}]
+                step_rec["status"] = "timeout"
+                step_rec["category"] = "post_script_timeout"
+                step_rec["error"] = str(exc)
+            except SandboxError as exc:
+                state.setdefault("runtime_touched", []).extend(exc.touched_values or [])
+                failed = failed + [{"target": "post_script", "passed": False,
+                                     "message": f"后置脚本错误: {exc}"}]
+                step_rec["status"] = "failed"
+                step_rec["category"] = "post_script_error"
+                step_rec["error"] = str(exc)
 
         step_rec["status_code"] = resp["status_code"]
         step_rec["response_time"] = resp["response_time"]
-        if failed:
+        if step_rec.get("status") in ("timeout", "failed") and step_rec.get("error"):
+            # 保留 post_script 的 category/status/error；断言失败时汇总原因。
+            if failed and step_rec.get("category") != "post_script_error":
+                step_rec["error"] = "; ".join(a["message"] for a in failed)
+        elif failed:
             step_rec["status"] = "failed"
             step_rec["error"] = "; ".join(a["message"] for a in failed)
         else:
             step_rec["status"] = "passed"
-    except Exception as e:  # 网络/发送错误
-        step_rec["status"] = "failed"
-        step_rec["error"] = f"请求执行异常: {e}"
+    except RequestPolicyBlocked as e:
+        step_rec["status"] = "blocked"
+        step_rec["category"] = "policy_blocked"
+        step_rec["reason_code"] = e.code
+        step_rec["error"] = str(e)
+        step_rec["duration_ms"] = int((time.time() - t0) * 1000)
+        return step_rec
+    except Exception as e:  # 网络/发送错误属于 error/timeout，不是断言失败
+        from web.execution import sanitize_error
+
+        exception_names = {cls.__name__ for cls in type(e).__mro__}
+        is_timeout = bool(exception_names & {"Timeout", "ConnectTimeout", "ReadTimeout"}) or "timed out" in str(e).lower()
+        step_rec["status"] = "timeout" if is_timeout else "error"
+        step_rec["category"] = "request_timeout" if is_timeout else "environment_or_request_error"
+        step_rec["error"] = sanitize_error(f"请求{'超时' if is_timeout else '执行异常'}: {e}")
     step_rec["duration_ms"] = int((time.time() - t0) * 1000)
     return step_rec
+
+
+def _skip_node(node: dict) -> dict:
+    return {
+        "name": node.get("name") or node.get("type") or "request",
+        "type": node.get("type") or "request",
+        "status": "skipped",
+        "error": "前序步骤失败/中止，本步骤未执行",
+        "duration_ms": 0,
+    }
+
+
+def _expression_error_values(expression: Any, exc: BaseException,
+                             variables: dict) -> list[str]:
+    """收集表达式异常消息中实际出现的字面量/变量值，供证据脱敏。"""
+    message = str(exc)
+    candidates: list[Any] = []
+
+    def walk_values(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                walk_values(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk_values(item)
+        else:
+            candidates.append(value)
+
+    walk_values(variables or {})
+    try:
+        for node in ast.walk(ast.parse(str(expression), mode="eval")):
+            if isinstance(node, ast.Constant):
+                candidates.append(node.value)
+    except Exception:
+        pass
+    found: list[str] = []
+    for value in candidates:
+        if isinstance(value, bool) or value is None:
+            continue
+        text = str(value)
+        if text and text in message and text not in found:
+            found.append(text)
+    return found
 
 
 def _exec_nodes(nodes: list, state: dict, endpoints_by_id: dict,
@@ -631,51 +861,92 @@ def _exec_nodes(nodes: list, state: dict, endpoints_by_id: dict,
     records: list[dict] = []
     for node in nodes or []:
         ntype = node.get("type") or "request"
+        deadline = state.get("deadline")
+        if deadline is not None and time.monotonic() >= deadline and not state.get("aborted"):
+            rec = {"name": node.get("name") or ntype, "type": ntype, "status": "timeout",
+                   "category": "suite_deadline", "error": "达到套件/用例总时限，后续节点已终止",
+                   "duration_ms": 0}
+            records.append(rec)
+            state["timeout"] = state.get("timeout", 0) + 1
+            state["aborted"] = True
+            continue
+        if state.get("aborted"):
+            records.append(_skip_node(node))
+            state["skipped"] = state.get("skipped", 0) + 1
+            continue
         if ntype == "request":
             rec = _exec_request_node(node, state, endpoints_by_id, sender, sleep_func, ws_sender)
             records.append(rec)
-            if rec["status"] == "failed":
-                state["failed"] += 1
+            if rec["status"] in ("failed", "error", "timeout", "blocked"):
+                state[rec["status"]] = state.get(rec["status"], 0) + 1
                 state["aborted"] = True
-                break
+                continue
             state["passed"] += 1
         elif ntype == "if":
             cond = node.get("condition", "")
             try:
                 ok = bool(safe_eval(cond, state["variables"]))
-            except SandboxError as e:
+            except Exception as e:
+                from web.execution import sanitize_error
+                if isinstance(e, SandboxError):
+                    state.setdefault("runtime_touched", []).extend(e.touched_values or [])
+                state.setdefault("runtime_touched", []).extend(
+                    _expression_error_values(cond, e, state["variables"]))
                 records.append({"name": node.get("name", "if"), "type": "if",
-                                "status": "failed", "error": f"条件表达式错误: {e}", "duration_ms": 0})
-                state["failed"] += 1
+                                "status": "error",
+                                "category": "condition_evaluation_error",
+                                "error": sanitize_error(f"条件表达式错误: {e}"),
+                                "duration_ms": 0})
+                state["error"] = state.get("error", 0) + 1
                 state["aborted"] = True
-                break
+                continue
             branch = node.get("then") if ok else node.get("else")
             rec = {"name": node.get("name") or "if", "type": "if", "status": "passed",
                    "condition": cond, "took_branch": "then" if ok else "else",
                    "duration_ms": 0, "children": _exec_nodes(branch or [], state, endpoints_by_id, sender, sleep_func, ws_sender)}
             records.append(rec)
-            if state["aborted"]:
-                break
         elif ntype == "loop":
-            rec = _exec_loop(node, state, endpoints_by_id, sender, sleep_func, ws_sender)
+            try:
+                rec = _exec_loop(node, state, endpoints_by_id, sender, sleep_func, ws_sender)
+            except Exception as exc:
+                from web.execution import sanitize_error
+                expression = node.get("items") if node.get("items") else (
+                    node.get("count") or node.get("times") or 0)
+                state.setdefault("runtime_touched", []).extend(
+                    _expression_error_values(expression, exc, state["variables"]))
+                rec = {"name": node.get("name") or "loop", "type": "loop",
+                       "status": "error", "category": "invalid_loop_definition",
+                       "error": sanitize_error(f"循环定义无效: {exc}"),
+                       "children": [], "duration_ms": 0}
+                state["error"] = state.get("error", 0) + 1
+                state["aborted"] = True
             records.append(rec)
-            if state["aborted"]:
-                break
         elif ntype == "wait":
             ms = node.get("ms") or node.get("duration_ms") or 0
             try:
                 ms = int(safe_eval(str(ms), state["variables"]))
-            except SandboxError:
-                ms = int(ms)
+            except Exception as exc:
+                try:
+                    ms = int(ms)
+                except (TypeError, ValueError):
+                    from web.execution import sanitize_error
+                    state.setdefault("runtime_touched", []).extend(
+                        _expression_error_values(ms, exc, state["variables"]))
+                    records.append({"name": node.get("name") or "wait", "type": "wait",
+                                    "status": "error", "category": "invalid_wait_duration",
+                                    "error": sanitize_error(f"等待时长无效: {exc}"),
+                                    "duration_ms": 0})
+                    state["error"] = state.get("error", 0) + 1
+                    state["aborted"] = True
+                    continue
             sleep_func(min(max(ms, 0), 60000))
             records.append({"name": node.get("name") or "wait", "type": "wait",
                             "status": "passed", "ms": ms, "duration_ms": ms})
         else:
             records.append({"name": node.get("name") or ntype, "type": ntype,
-                            "status": "failed", "error": f"未知节点类型: {ntype}", "duration_ms": 0})
-            state["failed"] += 1
+                            "status": "error", "error": f"未知节点类型: {ntype}", "duration_ms": 0})
+            state["error"] = state.get("error", 0) + 1
             state["aborted"] = True
-            break
     return records
 
 
@@ -716,14 +987,24 @@ def _exec_loop(node: dict, state: dict, endpoints_by_id: dict,
             ctx[item_var] = i
             children.extend(_exec_nodes(node.get("body") or [], state, endpoints_by_id, sender, sleep_func, ws_sender))
             iterations += 1
-    return {"name": name, "type": "loop", "status": "failed" if state["aborted"] else "passed",
+    loop_status = "passed"
+    if state.get("timeout"):
+        loop_status = "timeout"
+    elif state.get("error"):
+        loop_status = "error"
+    elif state["aborted"]:
+        loop_status = "failed"
+    return {"name": name, "type": "loop", "status": loop_status,
             "iterations": iterations, "children": children, "duration_ms": 0}
 
 
 def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None = None,
              variable_pool: dict | None = None, sender: Callable | None = None,
+             setup_sender: Callable | None = None, cleanup_sender: Callable | None = None,
              sleep_func: Callable | None = None,
-             ws_sender: Callable | None = None) -> dict:
+             ws_sender: Callable | None = None, timeout_seconds: float | None = None,
+             variables_resolved: bool = False,
+             auth_headers_by_ref: dict[int, dict] | None = None) -> dict:
     """执行一个 API 用例，返回结构化证据。
 
     case: {steps, variables, pre_script, post_script, endpoint_id}
@@ -739,16 +1020,41 @@ def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None =
     endpoints_by_id = endpoints_by_id or {}
     env = env or {}
 
-    # 变量合并：变量池 < 环境 variables < 用例 variables（运行时提取覆盖）
-    ctx = merge_variables(variable_pool, env.get("variables"), case.get("variables"))
-    state = {"variables": ctx, "env": env, "passed": 0, "failed": 0, "aborted": False}
+    # 路由器已按“项目<环境<套件<用例<本次运行”完整合并；直接调用时保留原语义。
+    ctx = (merge_variables(variable_pool, env.get("variables")) if variables_resolved
+           else merge_variables(variable_pool, env.get("variables"), case.get("variables")))
+    state = {"variables": ctx, "env": env, "passed": 0, "failed": 0, "error": 0,
+             "timeout": 0, "skipped": 0, "blocked": 0, "aborted": False,
+             "deadline": (time.monotonic() + float(timeout_seconds)) if timeout_seconds else None,
+             "resource_plan": case.get("resource_plan") or {},
+             "auth_headers_by_ref": auth_headers_by_ref or {}}
 
     logs_all: list[str] = []
     # 用例级前置脚本
     if case.get("pre_script"):
-        sr = run_sandbox_script(case["pre_script"], ctx)
-        logs_all.extend(sr["logs"])
-        ctx.update(sr["variables"])
+        script_timeout = float(env.get("script_timeout") or 2.0)
+        if state["deadline"] is not None:
+            script_timeout = min(script_timeout, max(0.05, state["deadline"] - time.monotonic()))
+        try:
+            sr = run_sandbox_script(case["pre_script"], ctx, timeout=script_timeout)
+            logs_all.extend(sr["logs"])
+            ctx.update(sr["variables"])
+            state.setdefault("runtime_touched", []).extend(sr.get("touched_values") or [])
+        except TimeoutError as exc:
+            touched = getattr(exc, "touched_values", []) or []
+            rec = {"name": "case_pre_script", "type": "script", "status": "timeout",
+                   "category": "pre_script_timeout", "error": str(exc), "duration_ms": 0}
+            return {"status": "timeout", "total": 1, "passed": 0, "failed": 0, "error": 0,
+                    "timeout": 1, "skipped": 0, "blocked": 0, "passed_rate": 0,
+                    "steps": [rec], "logs": logs_all, "variables": ctx,
+                    "_runtime_touched": touched}
+        except SandboxError as exc:
+            rec = {"name": "case_pre_script", "type": "script", "status": "failed",
+                   "category": "pre_script_error", "error": str(exc), "duration_ms": 0}
+            return {"status": "failed", "total": 1, "passed": 0, "failed": 1, "error": 0,
+                    "timeout": 0, "skipped": 0, "blocked": 0, "passed_rate": 0,
+                    "steps": [rec], "logs": logs_all, "variables": ctx,
+                    "_runtime_touched": exc.touched_values or []}
 
     steps = case.get("steps") or []
     # 没有 steps 但有 endpoint_id → 退化为单请求
@@ -756,27 +1062,157 @@ def run_case(case: dict, endpoints_by_id: dict | None = None, env: dict | None =
         steps = [{"type": "request", "name": case.get("name") or "request",
                   "endpoint_id": case["endpoint_id"]}]
 
-    step_records = _exec_nodes(steps, state, endpoints_by_id, sender, sleep_func, ws_sender)
-    logs_all = _flatten_logs(step_records)
+    setup_records: list[dict] = []
+    setup_counts = {k: 0 for k in ("passed", "failed", "error", "timeout", "skipped", "blocked")}
+    if case.get("setup_steps"):
+        setup_state = dict(state)
+        setup_state["runtime_touched"] = list(state.get("runtime_touched") or [])
+        setup_state.update({"passed": 0, "failed": 0, "error": 0, "timeout": 0,
+                            "skipped": 0, "blocked": 0, "aborted": False})
+        setup_records = _exec_nodes(case.get("setup_steps") or [], setup_state,
+                                    endpoints_by_id, setup_sender or sender, sleep_func, ws_sender)
+        for key in setup_counts:
+            setup_counts[key] = setup_state[key]
+        # setup 提取的变量写回主上下文；失败则不启动主业务步骤，避免带着缺失 token 创建资源。
+        ctx.update(setup_state["variables"])
+        state["variables"] = ctx
+        if setup_state["failed"] or setup_state["error"] or setup_state["timeout"] or setup_state["blocked"]:
+            state["aborted"] = True
 
-    # 用例级后置脚本
-    if case.get("post_script"):
+    if state.get("aborted") and any(r.get("status") in ("failed", "error", "timeout", "blocked")
+                                    for r in setup_records):
+        main_records = [{"name": "main", "type": "case", "status": "skipped",
+                         "error": "setup 未通过，主流程未执行"}]
+        for step in steps:
+            main_records.append(_skip_node(step))
+        step_records = main_records
+        state["skipped"] += len(steps)
+    else:
+        step_records = _exec_nodes(steps, state, endpoints_by_id, sender, sleep_func, ws_sender)
+    logs_all = _flatten_logs(step_records) + _flatten_logs(setup_records)
+
+    # 用例级后置脚本（setup 失败、主流程未启动时不执行）
+    if case.get("post_script") and not (state.get("aborted") and setup_records):
         try:
-            pr = run_sandbox_script(case["post_script"], ctx)
+            script_timeout = float(env.get("script_timeout") or 2.0)
+            if state["deadline"] is not None:
+                script_timeout = min(script_timeout, max(0.05, state["deadline"] - time.monotonic()))
+            pr = run_sandbox_script(case["post_script"], ctx, timeout=script_timeout)
             logs_all = list(logs_all) + pr["logs"]
             ctx.update(pr["variables"])
-        except SandboxError as e:
+            state.setdefault("runtime_touched", []).extend(pr.get("touched_values") or [])
+        except TimeoutError as e:
+            state["timeout"] += 1
+            state.setdefault("runtime_touched", []).extend(getattr(e, "touched_values", []) or [])
             step_records.append({"name": "case_post_script", "type": "script",
-                                 "status": "failed", "error": str(e), "duration_ms": 0})
+                                 "status": "timeout", "category": "post_script_timeout",
+                                 "error": str(e), "duration_ms": 0})
+        except SandboxError as e:
+            state["failed"] += 1
+            state.setdefault("runtime_touched", []).extend(e.touched_values or [])
+            step_records.append({"name": "case_post_script", "type": "script",
+                                 "status": "failed", "category": "post_script_error",
+                                 "error": str(e), "duration_ms": 0})
 
-    total = state["passed"] + state["failed"]
-    status = "passed" if state["failed"] == 0 and total > 0 else ("failed" if state["failed"] else "passed")
+    main_counts = {k: state[k] for k in ("passed", "failed", "error", "timeout", "skipped", "blocked")}
+    main_total = sum(main_counts[k] for k in ("passed", "failed", "error", "timeout"))
+    main_status = ("timeout" if main_counts["timeout"] else "error" if main_counts["error"]
+                   else "blocked" if main_total == 0 or main_counts["blocked"] or main_counts["skipped"]
+                   else "failed" if main_counts["failed"] else "passed")
+    cleanup_records: list[dict] = []
+    cleanup_counts = {k: 0 for k in ("passed", "failed", "error", "timeout", "skipped", "blocked")}
+    cleanup_status = "not_requested"
+    cleanup_policy = case.get("cleanup_policy") or {}
+    teardown = case.get("teardown_steps") or []
+    should_cleanup = bool(teardown)
+    resource_id_var = str((case.get("resource_plan") or {}).get("id_variable") or "")
+    resource_not_created = bool(resource_id_var and resource_id_var not in ctx and
+                                main_status == "blocked")
+    if should_cleanup and setup_records and any(
+            r.get("status") in ("failed", "error", "timeout", "blocked") for r in setup_records):
+        cleanup_status = "skipped_setup_failed"
+        cleanup_counts["skipped"] = len(teardown)
+        cleanup_records = [{"name": s.get("name") or "cleanup", "type": "request",
+                            "status": "skipped", "category": "setup_failed",
+                            "error": "setup 未通过，未进入资源创建主流程；清理未执行"}
+                           for s in teardown]
+    elif should_cleanup and resource_not_created:
+        cleanup_status = "skipped_resource_not_created"
+        cleanup_counts["skipped"] = len(teardown)
+        cleanup_records = [{"name": s.get("name") or "cleanup", "type": "request",
+                            "status": "skipped", "category": "resource_not_created",
+                            "error": "主流程在资源创建前阻断；没有可清理的资源 ID"}
+                           for s in teardown]
+    elif should_cleanup:
+        on_failure = str(cleanup_policy.get("on_failure") or "always")
+        if main_status != "passed" and on_failure == "preserve":
+            cleanup_status = "preserved"
+            cleanup_counts["skipped"] = len(teardown)
+            cleanup_records = [{"name": s.get("name") or "cleanup", "type": "request",
+                                "status": "skipped", "category": "resource_preserved",
+                                "error": cleanup_policy.get("preserve_reason") or
+                                "主流程未通过且 on_failure=preserve；保留现场，未执行清理"}
+                               for s in teardown]
+        else:
+            cleanup_state = dict(state)
+            cleanup_state["runtime_touched"] = list(state.get("runtime_touched") or [])
+            cleanup_state.update({"passed": 0, "failed": 0, "error": 0, "timeout": 0,
+                                  "skipped": 0, "blocked": 0, "aborted": False})
+            cleanup_records = _exec_nodes(teardown, cleanup_state, endpoints_by_id,
+                                          cleanup_sender or sender, sleep_func, ws_sender)
+            for key in cleanup_counts:
+                cleanup_counts[key] = cleanup_state[key]
+            ctx.update(cleanup_state["variables"])
+            cleanup_total = sum(cleanup_counts[k] for k in ("passed", "failed", "error", "timeout"))
+            cleanup_status = ("timeout" if cleanup_counts["timeout"] else
+                              "error" if cleanup_counts["error"] else
+                              "failed" if cleanup_counts["failed"] else
+                              "blocked" if cleanup_total == 0 or cleanup_counts["blocked"] else "passed")
+            if cleanup_status in ("failed", "error", "timeout", "blocked"):
+                for key in ("failed", "error", "timeout"):
+                    state[key] += cleanup_counts[key]
+                # blocked 不计入 total，但单独保留；最终 status=blocked 时
+                # 由统一的 +1 形成一个阻断项，不能重复累加每个节点。
+                state["blocked"] += cleanup_counts["blocked"]
+                # 清理断言失败也必须作为独立 error 阻断，不能只留下 failed。
+                if cleanup_status == "failed":
+                    state["error"] += 1
+                    cleanup_counts["error"] += 1
+
+    total = state["passed"] + state["failed"] + state["error"] + state["timeout"]
+    if state["timeout"]:
+        status = "timeout"
+    elif state["error"]:
+        status = "error"
+    elif total == 0:
+        status = "blocked"
+    elif state["blocked"]:
+        status = "blocked"
+    elif state["failed"]:
+        status = "failed"
+    elif state["skipped"]:
+        status = "blocked"
+    else:
+        status = "passed"
     return {
         "status": status,
         "total": total, "passed": state["passed"], "failed": state["failed"],
+        "error": state["error"], "timeout": state["timeout"], "skipped": state["skipped"],
+        "blocked": state["blocked"] + (1 if status == "blocked" and not state["blocked"] else 0),
+        "passed_rate": round(state["passed"] / total * 100, 2) if total else 0.0,
         "steps": step_records,
+        "setup": {"status": "passed" if setup_records and not any(
+            r.get("status") in ("failed", "error", "timeout", "blocked") for r in setup_records)
+            else ("not_requested" if not setup_records else "failed"),
+                  "counts": setup_counts, "steps": setup_records},
+        "cleanup": {"status": cleanup_status, "counts": cleanup_counts,
+                    "steps": cleanup_records, "policy": cleanup_policy},
+        "main_status": main_status,
+        "main_counts": main_counts,
+        "resource_plan": case.get("resource_plan") or {},
         "logs": logs_all,
         "variables": ctx,
+        "_runtime_touched": state.get("runtime_touched") or [],
     }
 
 
@@ -1068,9 +1504,23 @@ def _exec_ws_node(node: dict, state: dict, ep_def: dict, ws_sender: Callable) ->
     logs: list[str] = []
     pre = node.get("pre_script") or ep_def.get("pre_script") or ""
     if pre:
-        sr = run_sandbox_script(pre, ctx)
-        logs.extend(sr["logs"])
-        ctx.update(sr["variables"])
+        try:
+            sr = run_sandbox_script(pre, ctx)
+            logs.extend(sr["logs"])
+            ctx.update(sr["variables"])
+            state.setdefault("runtime_touched", []).extend(sr.get("touched_values") or [])
+        except TimeoutError as exc:
+            state.setdefault("runtime_touched", []).extend(getattr(exc, "touched_values", []) or [])
+            return {"name": name, "type": "request", "protocol": "ws",
+                    "status": "timeout", "category": "pre_script_timeout",
+                    "error": str(exc), "logs": logs,
+                    "duration_ms": int((time.time() - t0) * 1000)}
+        except SandboxError as exc:
+            state.setdefault("runtime_touched", []).extend(exc.touched_values or [])
+            return {"name": name, "type": "request", "protocol": "ws",
+                    "status": "failed", "category": "pre_script_error",
+                    "error": str(exc), "logs": logs,
+                    "duration_ms": int((time.time() - t0) * 1000)}
 
     url_preview = f"{ep_def.get('base_url','')}{ep_def.get('path','')}"
     step_rec: dict = {"name": name, "type": "request", "protocol": "ws",
@@ -1097,9 +1547,13 @@ def _exec_ws_node(node: dict, state: dict, ep_def: dict, ws_sender: Callable) ->
             step_rec["error"] = "; ".join(e for e in errs if e)
         else:
             step_rec["status"] = "passed"
-    except Exception as e:  # 连接/发送错误
-        step_rec["status"] = "failed"
-        step_rec["error"] = f"WebSocket 执行异常: {e}"
+    except Exception as e:  # WS 连接/发送错误属于环境/request error，不可被失败预算豁免
+        from web.execution import sanitize_error
+        exception_names = {cls.__name__ for cls in type(e).__mro__}
+        is_timeout = bool(exception_names & {"Timeout", "ConnectTimeout", "ReadTimeout"}) or "timed out" in str(e).lower()
+        step_rec["status"] = "timeout" if is_timeout else "error"
+        step_rec["category"] = "ws_timeout" if is_timeout else "ws_environment_or_request_error"
+        step_rec["error"] = sanitize_error(f"WebSocket {'超时' if is_timeout else '执行异常'}: {e}")
     step_rec["duration_ms"] = int((time.time() - t0) * 1000)
     return step_rec
 

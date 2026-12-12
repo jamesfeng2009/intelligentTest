@@ -17,6 +17,7 @@ class ProjectOut(BaseModel):
     id: int
     name: str
     description: str
+    test_data_policy: dict | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}

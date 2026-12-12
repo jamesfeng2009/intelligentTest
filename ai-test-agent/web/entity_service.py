@@ -24,6 +24,7 @@ from .models import (
     KnowledgeChunk,
     KnowledgeDoc,
     Project,
+    TestCase,
 )
 
 # 低置信阈值（与 agents/generation_guard.LOW_CONFIDENCE 一致）
@@ -178,7 +179,11 @@ def build_context_bundle(db: Session, project_id: int, requirement: str = "") ->
         if ent.source_chunk_id:
             chunk = db.get(KnowledgeChunk, ent.source_chunk_id)
             if chunk is not None:
-                fragment = chunk.content[:300]
+                # 历史/ID 复用数据也不能按全局 chunk 主键跨项目水合。
+                owned = db.query(KnowledgeDoc.id).filter_by(
+                    id=chunk.doc_id, project_id=project_id).first()
+                if owned is not None:
+                    fragment = chunk.content[:300]
         return {
             "id": ent.id, "name": ent.name, "etype": ent.etype,
             "relations": ent.relations, "confidence": ent.confidence,
@@ -266,7 +271,9 @@ def touch_entity(db: Session, entity_id: int, reason: str = "实体改版") -> i
     affected = db.query(AssertionLineage).filter_by(entity_id=entity_id, status="active").all()
     for row in affected:
         row.status = "pending_review"
+        case_row = db.get(TestCase, row.case_id)
         rev = CaseRevision(
+            project_id=int(case_row.project_id or ent.project_id or 0) if case_row else int(ent.project_id or 0),
             case_id=row.case_id, case_type=row.case_type,
             kind="entity_changed",
             before={"assertion_ref": row.assertion_ref, "status": "active"},

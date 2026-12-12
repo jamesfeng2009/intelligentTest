@@ -11,7 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
-from sqlalchemy import desc
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from web.models import TraceEntry
@@ -93,5 +93,6 @@ def query_trace(db: Session, trace_id: str, collapse: bool = False) -> dict:
 
 
 def recent_traces(db: Session, limit: int = 20) -> list[dict]:
-    rows = db.query(TraceEntry.trace_id).distinct().order_by(desc(TraceEntry.id)).limit(limit).all()
+    rows = (db.query(TraceEntry.trace_id).group_by(TraceEntry.trace_id)
+            .order_by(func.max(TraceEntry.id).desc()).limit(limit).all())
     return [r[0] for r in rows]

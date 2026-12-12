@@ -6,7 +6,8 @@
 - 纯新增文件，不改动任何现有 verify/test 脚本；
 - 缺凭据 / 服务不可达一律 [SKIP]，不算失败；
 - 每一项都有硬超时，绝不挂死；
-- 退出码永远为 0：[LIVE FAIL] 只标记不阻断（真凭据缺失/网络问题不应让 CI 变红）。
+- 缺少可选凭据/服务时 [SKIP]，明确不计 PASS；已执行项的 [LIVE FAIL] 返回 1，
+  避免真实 Chromium/网络功能失败被退出码 0 掩盖。
 
 五项检查：
   ① LLM function-calling 冒烟（env AI_TEST_LLM_API_KEY / .env）
@@ -17,7 +18,7 @@
 
 用法：
     python3 tools/verify_live.py
-退出码：恒为 0。
+退出码：存在已执行项 FAIL 时为 1；只有 SKIP 而无 FAIL 时为 0。
 """
 from __future__ import annotations
 
@@ -217,13 +218,12 @@ def check_ui_service() -> None:
                 f"（默认端口 8399；可用 AI_TEST_UI_SERVICE_URL 覆盖）。")
         return
 
-    # 3-5 步极简 goto + 点击用例（公开稳定页面 example.com，要求浏览器出网）
+    # 只验证真实 Chromium 导航、可见正文等待与断言。example.com 已移除旧的
+    # H1 和 More information 链接，不能把第三方页面改版误报成浏览器故障。
     code = (
         "await agent.aiNavigate('https://example.com');\n"
-        "await agent.aiWaitFor('Example Domain');\n"
-        "await agent.aiTap('More information...');\n"
-        "await agent.aiWaitFor('IANA');\n"
-        "await agent.aiAssert('IANA');\n"
+        "await agent.aiWaitFor('documentation examples');\n"
+        "await agent.aiAssert('This domain is for use in documentation examples');\n"
     )
     try:
         r = requests.post(
@@ -362,8 +362,9 @@ def main() -> int:
     ok = sum(1 for _, s, _ in SUMMARY if s == "OK")
     skip = sum(1 for _, s, _ in SUMMARY if s == "SKIP")
     fail = sum(1 for _, s, _ in SUMMARY if s == "FAIL")
-    print(f"汇总: OK={ok}  SKIP={skip}  FAIL={fail}（FAIL 仅标记，不阻断，退出码恒 0）", flush=True)
-    return 0
+    print(f"汇总: OK={ok}  SKIP={skip}  FAIL={fail}"
+          "（SKIP 是未验证边界，不计 PASS；真实 FAIL 返回 1）", flush=True)
+    return 1 if fail else 0
 
 
 if __name__ == "__main__":

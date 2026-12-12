@@ -14,9 +14,11 @@ from __future__ import annotations
 import base64
 import html
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from ..db import get_session
@@ -49,6 +51,15 @@ def _run_dict(r: m.AssetRun) -> dict:
         "total": r.total,
         "passed": r.passed,
         "failed": r.failed,
+        "error": getattr(r, "error", 0) or 0,
+        "timeout": getattr(r, "timeout", 0) or 0,
+        "skipped": getattr(r, "skipped", 0) or 0,
+        "blocked": getattr(r, "blocked", 0) or 0,
+        "passed_rate": getattr(r, "passed_rate", 0.0) or 0.0,
+        "gate": getattr(r, "gate", None) or {},
+        "context": getattr(r, "context", None) or {},
+        "task_id": getattr(r, "task_id", None),
+        "duration_ms": getattr(r, "duration_ms", 0) or 0,
         "steps": r.steps or [],
         "summary": r.summary or "",
         "trigger_type": r.trigger_type,
@@ -68,22 +79,24 @@ def _normalize_key(path: str) -> str:
     return path.lstrip("/")
 
 
-def _inline_media(path: str, mime: str) -> str:
+def _inline_media(path: str, mime: str, run_id: int | None = None) -> str:
     """把存储里的图片/视频转成自包含 HTML（base64 data URI）。
 
-    文件不存在或超过体积上限时，回退为 /storage/<key> 链接（在线环境仍可看）。
+    文件不存在或超过体积上限时，回退为按 run 授权的下载链接。
     """
     key = _normalize_key(path)
     if not key:
         return ""
+    fallback = (f"/api/asset-runs/{run_id}/media?key={html.escape(key, quote=True)}"
+                if run_id is not None else "")
     try:
         data = _storage.get(key)
     except Exception:  # noqa: BLE001
         data = None
     if data is None:
-        return f'<a class="ext" href="/storage/{html.escape(key)}">文件缺失，点击尝试打开</a>'
+        return f'<a class="ext" href="{fallback}">文件缺失，点击尝试打开</a>' if fallback else ""
     if len(data) > _INLINE_MAX_BYTES:
-        return f'<a class="ext" href="/storage/{html.escape(key)}">文件较大，点此在线查看</a>'
+        return f'<a class="ext" href="{fallback}">文件较大，点此在线查看</a>' if fallback else ""
     b64 = base64.b64encode(data).decode("ascii")
     return f'data:{mime};base64,{b64}'
 
@@ -125,15 +138,15 @@ def build_report_html(run: m.AssetRun) -> str:
         shots = []
         shot = st.get("screenshot")
         if shot:
-            uri = _inline_media(shot, "image/png")
+            uri = _inline_media(shot, "image/png", run.id)
             shots.append(f'<img class="shot" src="{uri}" alt="截图">')
         gif = st.get("gif")
         if gif:
-            uri = _inline_media(gif, "image/gif")
+            uri = _inline_media(gif, "image/gif", run.id)
             shots.append(f'<img class="shot" src="{uri}" alt="GIF">')
         video = st.get("video")
         if video:
-            uri = _inline_media(video, "video/mp4")
+            uri = _inline_media(video, "video/mp4", run.id)
             if uri.startswith("data:"):
                 shots.append(f'<video class="shot" src="{uri}" controls></video>')
             else:
@@ -208,17 +221,27 @@ def build_report_html(run: m.AssetRun) -> str:
 
 @router.get("/asset-runs")
 def list_runs(project_id: int | None = None, status: str | None = None,
-              target_type: str | None = None, limit: int = 200,
+              target_type: str | None = None, target_id: int | None = None,
+              task_id: int | None = None, limit: int = 200,
               db: Session = Depends(get_session),
               user: dict = Depends(require_role("report", "r"))):
-    query = db.query(m.AssetRun).order_by(m.AssetRun.id.desc())
+    from .. import api_assets
+    allowed = api_assets.accessible_project_ids(db, user)
+    if project_id:
+        api_assets.get_project(db, project_id, user=user)
+        allowed = [project_id]
+    query = db.query(m.AssetRun).filter(m.AssetRun.project_id.in_(allowed or [-1])).order_by(m.AssetRun.id.desc())
     if project_id:
         query = query.filter_by(project_id=project_id)
     if status:
         query = query.filter_by(status=status)
     if target_type:
         query = query.filter_by(target_type=target_type)
-    return [_run_dict(r) for r in query.limit(limit).all()]
+    if target_id:
+        query = query.filter_by(target_id=target_id)
+    if task_id:
+        query = query.filter_by(task_id=task_id)
+    return [_run_dict(r) for r in query.limit(min(int(limit), 1000)).all()]
 
 
 @router.get("/asset-runs/{run_id}")
@@ -227,7 +250,64 @@ def get_run(run_id: int, db: Session = Depends(get_session),
     r = db.get(m.AssetRun, run_id)
     if r is None:
         raise HTTPException(404, "运行记录不存在")
+    from .. import api_assets
+    api_assets.get_project(db, r.project_id, user=user)
     return _run_dict(r)
+
+
+@router.get("/asset-runs/{run_id}/media")
+def download_run_media(run_id: int, key: str, db: Session = Depends(get_session),
+                       user: dict = Depends(require_role("report", "r"))):
+    from .. import api_assets, artifacts as run_artifacts
+    r = db.get(m.AssetRun, run_id)
+    if r is None:
+        raise HTTPException(404, "运行记录不存在")
+    api_assets.get_project(db, r.project_id, user=user)
+    normalized = _normalize_key(key)
+    if not normalized or normalized.startswith("/") or "\x00" in normalized or ".." in Path(normalized).parts:
+        raise HTTPException(404, {"code": "media_not_found", "message": "证据不存在"})
+    allowed = set()
+    for step in r.steps or []:
+        if isinstance(step, dict):
+            for field in ("screenshot", "video", "gif", "trace"):
+                if step.get(field):
+                    allowed.add(_normalize_key(str(step[field])))
+    run_artifacts.register_run_artifacts(db, r)
+    rows = db.query(m.RunArtifact).filter_by(run_id=run_id).all()
+    allowed.update(_normalize_key(x.storage_path or "") for x in rows)
+    if normalized not in allowed:
+        raise HTTPException(404, {"code": "media_not_found", "message": "证据不属于该运行"})
+    row = next((x for x in rows if _normalize_key(x.storage_path or "") == normalized), None)
+    if row is None:
+        raise HTTPException(404, {"code": "artifact_missing", "message": "产物未登记"})
+    _, path = run_artifacts.get_artifact_for_project(db, row.id, r.project_id)
+    return FileResponse(path, media_type=row.content_type or "application/octet-stream",
+                        filename=row.filename)
+
+
+@router.get("/asset-runs/{run_id}/artifacts")
+def list_run_artifacts(run_id: int, db: Session = Depends(get_session),
+                       user: dict = Depends(require_role("report", "r"))):
+    from .. import api_assets, artifacts as run_artifacts
+    r = db.get(m.AssetRun, run_id)
+    if r is None:
+        raise HTTPException(404, "运行记录不存在")
+    api_assets.get_project(db, r.project_id, user=user)
+    run_artifacts.register_run_artifacts(db, r)
+    return {"run_id": run_id, "items": run_artifacts.list_for_run(db, run_id),
+            "total": len(run_artifacts.list_for_run(db, run_id))}
+
+
+@router.get("/asset-artifacts/{artifact_id}/download")
+def download_run_artifact(artifact_id: int, db: Session = Depends(get_session),
+                           user: dict = Depends(require_role("report", "r"))):
+    from .. import api_assets, artifacts as run_artifacts
+    row = db.get(m.RunArtifact, artifact_id)
+    if row is None:
+        raise HTTPException(404, {"code": "artifact_not_found", "message": "产物不存在"})
+    api_assets.get_project(db, row.project_id, user=user)
+    row, path = run_artifacts.get_artifact_for_project(db, artifact_id, row.project_id)
+    return FileResponse(path, media_type=row.content_type, filename=row.filename)
 
 
 @router.get("/asset-runs/{run_id}/report")
@@ -236,6 +316,8 @@ def download_report(run_id: int, db: Session = Depends(get_session),
     r = db.get(m.AssetRun, run_id)
     if r is None:
         raise HTTPException(404, "运行记录不存在")
+    from .. import api_assets
+    api_assets.get_project(db, r.project_id, user=user)
     html_body = build_report_html(r)
     return Response(
         content=html_body,

@@ -148,33 +148,48 @@ def main() -> None:
     orig_api = rc._do_api_run
     orig_ui = rc._do_ui_suite
     captured: dict = {}
-    rc._do_api_run = lambda database, cid: {"status": "passed", "variables": {"token": "TK123", "uid": "7"}}
-    async def _fake_ui(database, suite, pool, trigger_by):
+    rc._do_api_run = lambda database, cid, **kwargs: {"status": "passed", "variables": {"token": "TK123", "uid": "7"}}
+    async def _fake_ui(database, suite, pool, trigger_by, **kwargs):
         captured["pool"] = dict(pool)
         return {"status": "success", "passed": 2, "failed": 0, "total": 2,
                 "cases": [], "variables": pool, "degraded": False}
     rc._do_ui_suite = _fake_ui
     try:
-        suite_row = m.UiSuite(project_id=pid, name="登录态登录后套件", case_ids=[1],
+        api_case = m.ApiCase(project_id=pid, name="登录",
+                             steps=[{"type": "request", "name": "登录", "method": "POST",
+                                     "path": "/login"}], version=1, status="enabled")
+        db.add(api_case)
+        ui_case = m.UiCase(project_id=pid, name="已审批 UI", status="enabled",
+                           steps=[{"action": "goto", "params": {"url": "https://app.test"}}],
+                           variables={}, engine="playwright")
+        ui_case.content_hash = rc.ui_orch._hash_case(ui_case)
+        ui_case.review = {"decision": "approved", "reviewed_by": "qa",
+                          "content_hash": ui_case.content_hash}
+        db.add(ui_case); db.flush()
+        suite_row = m.UiSuite(project_id=pid, name="登录态登录后套件", case_ids=[ui_case.id],
                               variables={"base_url": "https://app"}, engine="playwright")
         db.add(suite_row); db.commit(); db.refresh(suite_row)
-        body = {"project_id": pid, "api_case_id": 1, "ui_suite_id": suite_row.id,
+        body = {"project_id": pid, "api_case_id": api_case.id, "ui_suite_id": suite_row.id,
+                "confirm_write_scope": True, "base_url": "http://127.0.0.1:9",
                 "mappings": [{"from_api_var": "token", "to_ui_var": "token"}]}
         out = asyncio.run(rc.run_mixed_suite(body, db=db, user=_USER))
         check("mixed 跑通", out["status"] == "success" and out["api_status"] == "passed", str(out))
         check("变量注入到 UI 变量池", captured["pool"].get("token") == "TK123", str(captured))
-        check("injected_variables 回传", out["injected_variables"] == {"token": "TK123"}, str(out))
+        check("injected_variables 响应掩码且不回传明文",
+              out["injected_variables"] == {"token": "********"} and
+              "TK123" not in str(out), str(out))
         # asset_runs 写了一条 mixed
         mixed_run = db.query(m.AssetRun).filter_by(target_type="mixed").first()
         check("mixed 写一条运行记录", mixed_run is not None and mixed_run.failed == 0)
 
-        # 执行器抛错 → degraded 不 500
-        def _boom(database, cid):
-            raise RuntimeError("api engine import missing")
+        # 执行器抛错 → 落 error，不 500、不留 running、不假绿
+        def _boom(database, cid, **kwargs):
+            raise RuntimeError("api engine import missing TK123")
         rc._do_api_run = _boom
         out2 = asyncio.run(rc.run_mixed_suite(body, db=db, user=_USER))
-        check("api 执行器异常→degraded", out2.get("status") == "degraded"
-              and out2.get("degraded") is True, str(out2))
+        check("api 执行器异常→error、gate 阻断且异常消息不回传密钥",
+              out2.get("status") == "error" and out2.get("degraded") is True and
+              out2.get("gate_passed") is False and "TK123" not in str(out2), str(out2))
     finally:
         rc._do_api_run = orig_api
         rc._do_ui_suite = orig_ui

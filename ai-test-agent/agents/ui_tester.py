@@ -232,8 +232,11 @@ class UITester:
             try:
                 result = self._call_service(task_id, script, base_url)
             except Exception as e:  # noqa: BLE001
-                last = {"status": "error", "error": str(e), "results": [], "screenshots": [],
-                        "countermeasures": applied}
+                status = "timeout" if isinstance(e, TimeoutError) else "error"
+                last = {"status": status, "error": str(e), "results": [
+                    {"name": "ui_service", "status": status, "error": str(e),
+                     "category": "ui_service_timeout" if status == "timeout" else "ui_service_unavailable"}
+                ], "screenshots": [], "countermeasures": applied}
                 break
             last = result
             if result.get("status") == "success":
@@ -293,13 +296,20 @@ class UITester:
         return script
 
     def _call_service(self, task_id: str, script: str, base_url: str) -> dict:
-        resp = requests.post(
-            f"{self.settings.ui_service_url}/api/ui/run",
-            json={"task_id": task_id, "test_code": script, "base_url": base_url, "timeout": 60000},
-            timeout=90,
-        )
-        resp.raise_for_status()
-        return resp.json()
+        import os
+        timeout = float(os.environ.get("AI_TEST_UI_SERVICE_TIMEOUT", "90"))
+        try:
+            resp = requests.post(
+                f"{self.settings.ui_service_url}/api/ui/run",
+                json={"task_id": task_id, "test_code": script, "base_url": base_url, "timeout": 60000},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except requests.Timeout as exc:
+            raise TimeoutError(f"UI 服务执行超过 {timeout:g}s") from exc
+        except requests.RequestException as exc:
+            raise ConnectionError(f"UI 服务不可达或返回错误: {type(exc).__name__}") from exc
 
     @staticmethod
     def _recoverable(error_text: str) -> bool:

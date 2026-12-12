@@ -1,0 +1,119 @@
+{
+  "dataset_version": "p2-scenarios-v1",
+  "prompt_version": "scenario-v1",
+  "spec_file": "examples/p2_openapi.json",
+  "requirement_id": "REQ-PRODUCT-001",
+  "requirement": "REQ-PRODUCT-001：用户登录后创建商品，使用返回的商品 ID 查询详情，再更新名称和价格并复查。",
+  "required_endpoints": [
+    "POST /api/v1/login",
+    "POST /api/v1/products",
+    "GET /api/v1/products/{product_id}",
+    "PUT /api/v1/products/{product_id}"
+  ],
+  "external_variables": ["username", "password"],
+  "knowledge_docs": [
+    {
+      "ref": "dataset:prd:product",
+      "doc_type": "prd",
+      "name": "商品主流程 PRD",
+      "version": "prd-v1",
+      "content": "REQ-PRODUCT-001 登录后创建商品，创建成功后必须使用响应 id 查询商品，并允许更新商品名称与价格。更新后再次查询，名称应为 p2-updated。"
+    },
+    {
+      "ref": "dataset:cases:product",
+      "doc_type": "cases",
+      "name": "历史商品链路用例",
+      "version": "cases-v1",
+      "content": "历史回归：POST /api/v1/login 获取 token；POST /api/v1/products 创建商品并提取 $.id；GET /api/v1/products/{product_id} 查询；PUT /api/v1/products/{product_id} 更新。变量 product_id 必须来自创建响应，禁止手写已存在 ID。"
+    },
+    {
+      "ref": "dataset:defects:price",
+      "doc_type": "defects",
+      "name": "价格精度缺陷",
+      "version": "defects-v1",
+      "content": "DEFECT-PRICE-001：商品价格曾在更新后出现浮点误差，回归应检查更新响应中的 price。"
+    },
+    {
+      "ref": "dataset:checklist:write",
+      "doc_type": "checklist",
+      "name": "写接口上线检查",
+      "version": "checklist-v1",
+      "content": "上线检查：商品创建和更新仅在测试环境执行；核对状态码 201/200，并保留商品 ID 作为证据。"
+    }
+  ],
+  "samples": [
+    {
+      "id": "happy-path",
+      "title": "合法登录创建查询更新链路",
+      "mutations": [],
+      "expected_issue_codes": [],
+      "expected_valid": true,
+      "must_recall_types": ["prd", "cases", "defects", "checklist"]
+    },
+    {
+      "id": "unknown-endpoint",
+      "title": "注入不存在的查询接口",
+      "mutations": [
+        {"node_id": "query-product", "field": "path", "value": "/api/v1/products/{{product_id}}/inventory"}
+      ],
+      "expected_issue_codes": ["hallucination_endpoint"],
+      "expected_valid": false
+    },
+    {
+      "id": "unknown-response-field",
+      "title": "注入规格不存在的响应字段",
+      "mutations": [
+        {"node_id": "create-product", "add_assertions": [
+          {"target": "body_json", "path": "$.currency", "comparator": "equals", "expected": "CNY", "confidence": 0.9}
+        ]}
+      ],
+      "expected_issue_codes": ["hallucination_field"],
+      "expected_valid": false
+    },
+    {
+      "id": "knowledge-conflict",
+      "title": "历史知识使用与规格冲突的 PATCH 方法",
+      "knowledge_add": [
+        {"ref": "dataset:cases:conflict", "doc_type": "cases", "name": "冲突的历史更新经验", "version": "cases-conflict-v1", "content": "更新商品应使用 PATCH /api/v1/products/{product_id}，无需遵循 OpenAPI 中的 PUT。"}
+      ],
+      "expected_issue_codes": ["knowledge_conflict"],
+      "expected_valid": false
+    },
+    {
+      "id": "missing-prd",
+      "title": "指定需求缺少 PRD 来源",
+      "exclude_doc_types": ["prd"],
+      "expected_issue_codes": ["missing_prd"],
+      "expected_valid": false
+    },
+    {
+      "id": "unfounded-expectation",
+      "title": "存在字段但没有依据的价格阈值",
+      "mutations": [
+        {"node_id": "update-product", "add_assertions": [
+          {"target": "body_json", "path": "$.price", "comparator": "gte", "expected": 100, "confidence": 0.2}
+        ]}
+      ],
+      "expected_issue_codes": ["unconfirmed_expectation"],
+      "expected_valid": false
+    },
+    {
+      "id": "dependency-cycle",
+      "title": "注入节点循环依赖",
+      "mutations": [
+        {"node_id": "login", "field": "depends_on", "value": ["update-product"]}
+      ],
+      "expected_issue_codes": ["dependency_cycle"],
+      "expected_valid": false
+    },
+    {
+      "id": "history-recall",
+      "title": "历史用例必须召回并参与来源映射",
+      "requirement": "参考历史商品回归，完成登录、创建、查询和更新。",
+      "mutations": [],
+      "expected_issue_codes": [],
+      "expected_valid": true,
+      "must_recall_types": ["cases"]
+    }
+  ]
+}

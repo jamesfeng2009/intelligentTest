@@ -4,12 +4,37 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
+from .. import api_assets
 from ..db import get_session
 from ..models import KnowledgeChunk, KnowledgeDoc, KnowledgeFeedback
 from ..schemas import KnowledgeDocOut, KnowledgeFeedbackIn, KnowledgeUploadIn, RagQueryIn
 from .auth import require_role
 
 router = APIRouter()
+
+
+def _project(db: Session, project_id: int, user: dict, *, write: bool = False):
+    """知识对象与其他资产使用同一套项目级授权，不能只凭全局角色跨项目读写。"""
+    from ..api_assets import require_project
+    return require_project(db, int(project_id or 0), write=write, user=user)
+
+
+def _doc(db: Session, doc_id: int, user: dict, *, write: bool = False) -> KnowledgeDoc:
+    doc = db.get(KnowledgeDoc, int(doc_id or 0))
+    if doc is None:
+        raise HTTPException(404, "知识文档不存在")
+    _project(db, doc.project_id, user, write=write)
+    return doc
+
+
+def _chunk_project_id(db: Session, chunk_id: int) -> int:
+    chunk = db.get(KnowledgeChunk, int(chunk_id or 0))
+    if chunk is None:
+        raise HTTPException(404, f"chunk_id={chunk_id} 不存在")
+    doc = db.get(KnowledgeDoc, chunk.doc_id)
+    if doc is None:
+        raise HTTPException(404, "知识文档不存在")
+    return int(doc.project_id)
 
 
 def ingest_text(db: Session, project_id: int, doc_type: str, name: str, content: str) -> KnowledgeDoc:
@@ -71,6 +96,7 @@ def upload_doc(body: KnowledgeUploadIn, db: Session = Depends(get_session),
         raise HTTPException(422, f"doc_type 必须是 {list(DOC_TYPES)}")
     if not (body.content or "").strip():
         raise HTTPException(422, "content 不能为空")
+    _project(db, body.project_id, user, write=True)
     return ingest_text(db, body.project_id, body.doc_type, body.name, body.content)
 
 
@@ -92,6 +118,7 @@ async def upload_doc_file(
 
     if doc_type not in DOC_TYPES:
         raise HTTPException(422, f"doc_type 必须是 {list(DOC_TYPES)}")
+    _project(db, project_id, user, write=True)
     filename = name or file.filename or "upload"
     data = await file.read()
     try:
@@ -104,16 +131,22 @@ async def upload_doc_file(
 @router.get("/knowledge", response_model=list[KnowledgeDocOut])
 def list_docs(project_id: int | None = None, db: Session = Depends(get_session),
               user: dict = Depends(require_role("knowledge", "r"))):
+    from ..api_assets import accessible_project_ids
     q = db.query(KnowledgeDoc).order_by(KnowledgeDoc.id.desc())
-    if project_id:
+    if project_id is not None:
+        _project(db, project_id, user)
         q = q.filter_by(project_id=project_id)
+    elif user.get("role") != "admin":
+        allowed = accessible_project_ids(db, user)
+        q = q.filter(KnowledgeDoc.project_id.in_(allowed or [-1]))
     return q.all()
 
 
 @router.get("/knowledge/{doc_id}/chunks")
 def doc_chunks(doc_id: int, db: Session = Depends(get_session),
                user: dict = Depends(require_role("knowledge", "r"))):
-    rows = db.query(KnowledgeChunk).filter_by(doc_id=doc_id).order_by(KnowledgeChunk.seq).all()
+    doc = _doc(db, doc_id, user)
+    rows = db.query(KnowledgeChunk).filter_by(doc_id=doc.id).order_by(KnowledgeChunk.seq).all()
     return [{"seq": r.seq, "content": r.content[:500], "source": r.source} for r in rows]
 
 
@@ -122,6 +155,7 @@ def retrieve(body: RagQueryIn, db: Session = Depends(get_session),
              user: dict = Depends(require_role("knowledge", "r"))):
     from knowledge.retriever import retrieve
 
+    _project(db, body.project_id, user)
     return retrieve(db, body.project_id, body.question, top_k=body.top_k, doc_types=body.doc_types)
 
 
@@ -131,6 +165,7 @@ def rag_generate(body: RagQueryIn, db: Session = Depends(get_session),
     from core.llm import create_llm
     from knowledge.rag import rag_generate
 
+    _project(db, body.project_id, user)
     llm = create_llm()
     return rag_generate(db, body.project_id, body.question, llm.chat_text,
                         doc_types=body.doc_types, top_k=body.top_k)
@@ -145,8 +180,7 @@ def submit_feedback(body: KnowledgeFeedbackIn, db: Session = Depends(get_session
     """
     if body.vote not in (1, -1):
         raise HTTPException(422, "vote 必须是 1（赞）或 -1（踩）")
-    if db.get(KnowledgeChunk, body.chunk_id) is None:
-        raise HTTPException(404, f"chunk_id={body.chunk_id} 不存在")
+    _project(db, _chunk_project_id(db, body.chunk_id), user, write=True)
     row = KnowledgeFeedback(
         chunk_id=body.chunk_id,
         query=(body.query or "")[:512],
@@ -166,9 +200,10 @@ def eval_recall(body: dict, db: Session = Depends(get_session),
     from knowledge.eval_recall import evaluate_recall
     from knowledge.retriever import retrieve
 
-    project_id = body.get("project_id")
+    project_id = api_assets.parse_int(body.get("project_id"), "project_id")
+    _project(db, project_id, user, write=True)
     gold = body.get("gold", {})
-    k = int(body.get("k", 3))
+    k = api_assets.parse_int(body.get("k", 3), "k", minimum=1, maximum=100)
 
     def _retrieve(query: str, kk: int):
         return retrieve(db, project_id, query, top_k=kk)

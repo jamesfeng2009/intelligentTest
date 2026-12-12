@@ -321,16 +321,95 @@ _CODEGEN_PATTERNS: list[tuple[re.Pattern, str]] = [
 ]
 
 
-def normalize_codegen_to_steps(codegen: str) -> list[dict[str, Any]]:
-    """把 Playwright codegen 产出的脚本行归一化为结构化 steps。
+def normalize_natural_language(text: str) -> dict[str, Any]:
+    """把受限、明确的中文/英文操作指令转成草稿步骤。
 
-    无法识别的行被忽略（不是错误），尽量把可识别的导航/点击/输入串成可执行步骤。
+    不调用 LLM，不猜测缺失定位器；无法确定的行返回 errors，调用方必须让
+    用户补全后才能保存/启用。支持示例：
+      打开 https://example.com
+      填写 label=关键词 为 hello
+      点击 role=button[name=搜索]
+      等待文本 查询完成
     """
     steps: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for line_no, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        step = None
+        try:
+            if m := re.search(r"(?:打开|访问|导航到|goto|open)\s+(\S+)", line, re.I):
+                step = {"action": "goto", "target": {"locator_type": "url", "locator_value": ""},
+                        "params": {"url": m.group(1)}, "assert": None}
+            elif m := re.search(r"(?:填写|输入|input|fill)\s+(.+?)\s+为\s+(.*)$", line, re.I):
+                target = _parse_inline_target(m.group(1))
+                step = {"action": "input", "target": target, "params": {"value": m.group(2)},
+                        "assert": None}
+            elif m := re.search(r"(?:填写|输入|input|fill)\s+(\S+)\s+(.*)$", line, re.I):
+                target = _parse_inline_target(m.group(1))
+                step = {"action": "input", "target": target, "params": {"value": m.group(2)},
+                        "assert": None}
+            elif m := re.search(r"(?:点击|单击|click)\s+(.+)$", line, re.I):
+                target = _parse_inline_target(m.group(1))
+                step = {"action": "click", "target": target, "params": {}, "assert": None}
+            elif m := re.search(r"(?:选择|下拉选择|select)\s+(.+?)\s+为\s+(.*)$", line, re.I):
+                target = _parse_inline_target(m.group(1))
+                step = {"action": "select", "target": target, "params": {"value": m.group(2)},
+                        "assert": None}
+            elif m := re.search(r"(?:等待文本|断言文本|wait for text|expect text)\s+(.+)$", line, re.I):
+                step = {"action": "wait", "target": {"locator_type": "css", "locator_value": "body"},
+                        "params": {}, "assert": {"type": "text_visible", "expected": m.group(1)}}
+            if step is None:
+                errors.append({"line": line_no, "raw": raw[:300],
+                               "reason": "无法确定动作或定位器；请使用“点击 css=#id”等明确格式"})
+                continue
+            seq = len(steps) + 1
+            step.update({"seq": seq, "timeout_ms": 10000, "on_fail": "abort", "extract": None})
+            validation = validate_steps([step])
+            if validation:
+                errors.append({"line": line_no, "raw": raw[:300], "reason": "；".join(validation)})
+                continue
+            steps.append(step)
+        except Exception as exc:  # noqa: BLE001 单行错误不影响其他行诊断
+            errors.append({"line": line_no, "raw": raw[:300], "reason": f"解析失败：{exc}"})
+    return {"steps": steps, "count": len(steps), "errors": errors,
+            "error_count": len(errors), "ignored": [], "ignored_count": 0,
+            "status": "converted" if steps and not errors else
+                      ("invalid" if errors else "no_supported_steps"),
+            "mode": "deterministic_rules_v1", "requires_review": True}
+
+
+def _parse_inline_target(text: str) -> dict[str, Any]:
+    raw = str(text or "").strip().strip("“”\"'")
+    # role=button[name=搜索] / label=关键词 / css=#kw / text=登录
+    m = re.match(r"^(id|css|xpath|text|role|label|placeholder|testid|aria|title|regex)\s*=\s*(.+)$",
+                 raw, re.I)
+    if m:
+        kind, value = m.group(1).lower(), m.group(2).strip()
+        params = {}
+        if kind == "role":
+            rm = re.match(r"([^\[]+)\[name=(.*?)\]$", value)
+            if rm:
+                value, params["name"] = rm.group(1).strip(), rm.group(2).strip()
+        return {"locator_type": kind, "locator_value": value, "params": params}
+    # 明确的 #css、//xpath 可推断；普通自然语言名称不猜测。
+    if raw.startswith(("#", ".", "[")):
+        return {"locator_type": "css", "locator_value": raw, "params": {}}
+    if raw.startswith(("//", "xpath=")):
+        return {"locator_type": "xpath", "locator_value": raw.removeprefix("xpath="), "params": {}}
+    raise ValueError("缺少明确定位器类型，例如 css=#submit、role=button[name=提交]")
+
+
+def normalize_codegen_report(codegen: str) -> dict[str, Any]:
+    """逐行转换录制脚本；忽略项与解析错误均带真实行号，不执行代码。"""
+    steps: list[dict[str, Any]] = []
+    ignored: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
     seq = 0
-    for raw_line in (codegen or "").splitlines():
+    for line_no, raw_line in enumerate((codegen or "").splitlines(), 1):
         line = raw_line.strip()
-        if not line or line.startswith("//") or line.startswith("test("):
+        if not line or line.startswith("//") or line.startswith("#") or line.startswith("test("):
             continue
         matched = False
         for rx, kind in _CODEGEN_PATTERNS:
@@ -364,9 +443,23 @@ def normalize_codegen_to_steps(codegen: str) -> list[dict[str, Any]]:
             elif kind == "css_select":
                 steps.append(_mk_step(seq, "select", "css", gd["v"], {"value": gd["val"]}))
             break
-        # 未匹配行：忽略
-        _ = matched
-    return steps
+        if not matched:
+            item = {"line": line_no, "raw": raw_line[:300]}
+            if re.search(r"\.(?:goto|click|fill|hover|select_option|selectOption)\s*\(", line):
+                item["reason"] = "识别到支持的操作，但选择器/参数或 await 形式无法静态解析"
+                errors.append(item)
+            else:
+                item["reason"] = "非支持的录制语句（断言、等待、变量或样板代码），未生成步骤"
+                ignored.append(item)
+    return {"steps": steps, "count": len(steps), "ignored": ignored, "errors": errors,
+            "ignored_count": len(ignored), "error_count": len(errors),
+            "status": "converted" if steps and not errors else
+                      ("invalid" if errors else "no_supported_steps")}
+
+
+def normalize_codegen_to_steps(codegen: str) -> list[dict[str, Any]]:
+    """兼容旧调用；需要诊断时使用 normalize_codegen_report。"""
+    return normalize_codegen_report(codegen)["steps"]
 
 
 def _mk_step(seq: int, action: str, lt: str, lv: str, params: dict[str, Any]) -> dict[str, Any]:

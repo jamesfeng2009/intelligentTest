@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from core.llm import BaseLLM
@@ -63,10 +64,12 @@ class HermesEngine:
                  approvals: ApprovalManager | None = None,
                  concurrency: int = 4,
                  timeouts: dict[str, float] | None = None,
-                 token_budget: int = 6000) -> None:
+                 token_budget: int = 6000,
+                 role: str = "") -> None:
         self.llm = llm
         self.db = db
         self.user_id = user_id
+        self.role = role
         self.project_id = project_id
         self.registry = registry
         self.emit = emit or _noop_emit
@@ -195,7 +198,7 @@ class HermesEngine:
                 "message": f"写工具 {name} 已进入草稿确认（{point}），等待用户在前端批准后执行。"}
 
     def _ctx(self) -> dict:
-        return {"db": self.db, "user_id": self.user_id,
+        return {"db": self.db, "user_id": self.user_id, "role": self.role,
                 "project_id": self.project_id, "project_default": self.project_id}
 
     # ------------------------------------------------------------------ 其余
@@ -252,28 +255,68 @@ class HermesEngine:
 
 
 # ------------------------------------------------------------------ 写工具批准执行（供 REST 调用）
-async def execute_pending_action(db: Session, action_id: int, registry: ToolRegistry = DEFAULT_REGISTRY) -> dict:
-    """用户在前端 approve 后真正执行写工具，落 executed。"""
+async def execute_pending_action(db: Session, action_id: int, registry: ToolRegistry = DEFAULT_REGISTRY,
+                                 user: dict | None = None) -> dict:
+    """批准时重新校验项目权限；撤权或项目变化后旧草稿不得执行。"""
     action = db.get(m.PendingAction, action_id)
     if action is None:
         return {"error": "not_found", "message": f"待办动作 {action_id} 不存在"}
-    if action.status != "draft":
-        return {"error": "bad_state", "message": f"动作状态为 {action.status}，不可重复执行"}
-    action.status = "executed"
-    action.decided_at = _now()
-    ctx = {"db": db, "user_id": action.user_id, "project_id": action.project_id,
-           "project_default": action.project_id}
+    actor = user or {"username": action.user_id, "role": ""}
+    if actor.get("username") != action.user_id:
+        return {"error": "forbidden", "message": "待办动作不属于当前用户"}
+    from web.api_assets import can_access_project
+    project = db.get(m.Project, action.project_id) if action.project_id else None
+    if project is None or not can_access_project(db, project, user=actor, write=True):
+        denied = db.execute(update(m.PendingAction).where(
+            m.PendingAction.id == action_id,
+            m.PendingAction.status == "draft",
+            m.PendingAction.user_id == action.user_id,
+        ).values(status="rejected", decided_at=_now(),
+                 result_ref=json.dumps({"error": "forbidden", "message": "项目权限已变更"},
+                                       ensure_ascii=False)[:200]))
+        db.commit()
+        if denied.rowcount != 1:
+            return {"error": "bad_state", "message": "动作已被其他请求处理"}
+        return {"error": "forbidden", "message": "项目权限已变更，动作已拒绝"}
+    # 原子认领是并发 approve 的唯一闸门：先提交 claimed/executed，再执行副作用。
+    # 崩溃后动作保持 executed/unknown，不自动重放，避免重复写记忆或重复跑套件。
+    claimed = db.execute(update(m.PendingAction).where(
+        m.PendingAction.id == action_id,
+        m.PendingAction.status == "draft",
+        m.PendingAction.user_id == action.user_id,
+    ).values(status="executed", decided_at=_now(), result_ref="claimed"))
+    db.commit()
+    if claimed.rowcount != 1:
+        db.expire_all()
+        current = db.get(m.PendingAction, action_id)
+        status = current.status if current else "missing"
+        return {"error": "bad_state", "message": f"动作状态为 {status}，不可重复执行"}
+    action = db.get(m.PendingAction, action_id)
+    ctx = {"db": db, "user_id": action.user_id, "role": actor.get("role", ""),
+           "project_id": action.project_id, "project_default": action.project_id}
     res = await registry.execute(action.tool_name, action.args or {}, ctx)
+    if isinstance(res, dict) and res.get("error") in {"forbidden", "not_found", "project_forbidden"}:
+        action.status = "rejected"
     action.result_ref = json.dumps(res, ensure_ascii=False)[:200]
     db.commit()
-    return {"ok": True, "pending_id": action.id, "tool": action.tool_name, "result": res}
+    return {"ok": not (isinstance(res, dict) and res.get("error")),
+            "pending_id": action.id, "tool": action.tool_name, "result": res}
 
 
 def reject_pending_action(db: Session, action_id: int) -> dict:
     action = db.get(m.PendingAction, action_id)
     if action is None:
         return {"error": "not_found"}
-    action.status = "rejected"
-    action.decided_at = _now()
+    if action.status == "rejected":
+        return {"ok": True, "pending_id": action.id, "status": "rejected"}
+    claimed = db.execute(update(m.PendingAction).where(
+        m.PendingAction.id == action_id,
+        m.PendingAction.status == "draft",
+    ).values(status="rejected", decided_at=_now()))
     db.commit()
+    if claimed.rowcount != 1:
+        db.expire_all()
+        current = db.get(m.PendingAction, action_id)
+        return {"error": "bad_state",
+                "message": f"动作状态为 {current.status if current else 'missing'}，不能驳回"}
     return {"ok": True, "pending_id": action.id, "status": "rejected"}

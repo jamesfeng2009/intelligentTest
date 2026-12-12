@@ -4,8 +4,8 @@
 //   {
 //     status: 'success' | 'failed' | 'error' | 'degraded' | 'selenium_unavailable',
 //     steps: [{ seq, name, status: 'passed'|'failed', logs:[], screenshot:<abs path>,
-//               video:<abs path|null>, duration_ms, error, extracted?:{var:value} }],
-//     logs: [], screenshots: [<abs paths>], video: <abs path|null>,
+//               video:<abs path|null>, trace:<abs path|null>, duration_ms, error, extracted?:{var:value} }],
+//     logs: [], screenshots: [<abs paths>], video: <abs path|null>, trace: <abs path|null>,
 //     engine: 'playwright'|'selenium'|'simulated', duration_ms, simulated?: bool
 //   }
 //
@@ -118,7 +118,8 @@ async function execPwAssert(page, step, logs) {
   if (!ass) return;
   const T = decideTimeouts(step);
   const loc = pwLocator(page, step.target || {});
-  logs.push('断言: ' + ass.type + ' = ' + ass.expected);
+  // 期望值可能含密码/token；只记录断言类型，不把原值写入日志。
+  logs.push('断言: ' + ass.type);
   switch (ass.type) {
     case 'text_visible':
       await page.getByText(esc(ass.expected), { exact: false }).first()
@@ -160,25 +161,51 @@ async function execPwExtract(page, step) {
 
 // ------------------------------------------------------------------ Playwright 引擎
 
+const PLAYWRIGHT_BROWSERS = new Set(['chromium', 'firefox', 'webkit']);
+const TRACE_MODES = new Set(['retain-on-failure', 'on', 'off']);
+
 async function runPlaywright(opts) {
-  const { chromium } = require('playwright');
+  const playwright = require('playwright');
+  const requestedBrowser = opts.browser == null ? '' : String(opts.browser).trim().toLowerCase();
+  const browserName = requestedBrowser || 'chromium';
+  if (!PLAYWRIGHT_BROWSERS.has(browserName)) {
+    throw new Error('不支持的 browser；可选 chromium/firefox/webkit');
+  }
+  const browserType = playwright[browserName];
+  if (!browserType || typeof browserType.launch !== 'function') {
+    throw new Error(`Playwright ${browserName} 不可用`);
+  }
+  const requestedTrace = opts.trace == null ? '' : String(opts.trace).trim().toLowerCase();
+  const traceMode = requestedTrace || 'retain-on-failure';
+  if (!TRACE_MODES.has(traceMode)) {
+    throw new Error('不支持的 trace；可选 retain-on-failure/on/off');
+  }
+
   const steps = opts.steps || [];
   const runDir = path.join(EVIDENCE_ROOT, `${opts.task_id || 'run'}-${Date.now()}`);
   ensureDir(runDir);
   const videoDir = path.join(runDir, 'video');
   ensureDir(videoDir);
 
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({
+  const browser = await browserType.launch({ headless: true });
+  const contextOptions = {
     viewport: { width: 1440, height: 900 },
     recordVideo: { dir: videoDir, size: { width: 1440, height: 900 } },
-  });
+  };
+  if (opts.base_url) contextOptions.baseURL = String(opts.base_url);
+  const context = await browser.newContext(contextOptions);
+  let tracingStarted = false;
+  if (traceMode !== 'off') {
+    await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
+    tracingStarted = true;
+  }
   const page = await context.newPage();
   const allLogs = [];
   const shotPaths = [];
   const results = [];
   let aborted = false;
   let videoPath = null;
+  let tracePath = null;
 
   try {
     for (let i = 0; i < steps.length; i++) {
@@ -187,7 +214,7 @@ async function runPlaywright(opts) {
       const rec = {
         seq: step.seq || (i + 1),
         name: `${step.action || 'step'}: ${(step.target && step.target.locator_value) || (step.params && step.params.url) || ''}`.trim(),
-        status: 'passed', logs: [], screenshot: null, video: null,
+        status: 'passed', logs: [], screenshot: null, video: null, trace: null,
         duration_ms: 0, error: '', extracted: null,
       };
       try {
@@ -216,9 +243,23 @@ async function runPlaywright(opts) {
     const failed = results.filter(r => r.status === 'failed').length;
     const result = {
       status: failed > 0 ? 'failed' : 'success',
-      steps: results, logs: allLogs, screenshots: shotPaths, video: videoPath,
+      steps: results, logs: allLogs, screenshots: shotPaths, video: videoPath, trace: null,
       engine: 'playwright', run_dir: runDir,
     };
+    // trace 必须在 context.close() 前停止；成功且仅失败保留时不传 path，直接丢弃。
+    if (tracingStarted) {
+      if (traceMode === 'on' || failed > 0) {
+        tracePath = path.resolve(runDir, 'trace.zip');
+        await context.tracing.stop({ path: tracePath });
+      } else {
+        await context.tracing.stop();
+      }
+      tracingStarted = false;
+      if (tracePath) {
+        result.trace = tracePath;
+        results.forEach(r => { r.trace = tracePath; });
+      }
+    }
     // context.close() 后再回填视频路径（webm 在 close 时落盘）
     try {
       await context.close();
@@ -259,13 +300,13 @@ async function runSelenium(opts) {
 
   if (!seleniumAvailable()) {
     return { status: 'selenium_unavailable', steps: [], logs: [], screenshots: [],
-             video: null, engine: 'selenium',
+             video: null, trace: null, engine: 'selenium',
              error: 'selenium 不可用：未安装 selenium-webdriver（npm i selenium-webdriver）' };
   }
   const cd = whichChromedriver();
   if (!cd) {
     return { status: 'selenium_unavailable', steps: [], logs: [], screenshots: [],
-             video: null, engine: 'selenium',
+             video: null, trace: null, engine: 'selenium',
              error: 'selenium 不可用：未找到 chromedriver（安装后设 CHROMEDRIVER_PATH 或加入 PATH）' };
   }
 
@@ -287,7 +328,7 @@ async function runSelenium(opts) {
       const t0 = Date.now();
       const rec = { seq: step.seq || (i + 1),
         name: `${step.action || 'step'}: ${(step.target && step.target.locator_value) || ''}`.trim(),
-        status: 'passed', logs: [], screenshot: null, video: null,
+        status: 'passed', logs: [], screenshot: null, video: null, trace: null,
         duration_ms: 0, error: '', extracted: null };
       try {
         if (aborted) { rec.status = 'failed'; rec.error = '前置步骤失败，已 abort'; }
@@ -321,7 +362,7 @@ async function runSelenium(opts) {
     const failed = results.filter(r => r.status === 'failed').length;
     return {
       status: failed > 0 ? 'failed' : 'success',
-      steps: results, logs: allLogs, screenshots: shotPaths, video: gif,
+      steps: results, logs: allLogs, screenshots: shotPaths, video: gif, trace: null,
       engine: 'selenium', gif_note: gif ? null : '未检测到 ffmpeg，未合成 GIF，已返回分步截图',
       run_dir: runDir,
     };
@@ -395,11 +436,11 @@ function runSimulated(opts) {
     seq: s.seq || (i + 1),
     name: `${s.action || 'step'}: ${(s.target && s.target.locator_value) || (s.params && s.params.url) || ''}`.trim(),
     status: 'passed', logs: ['[simulated] 模拟执行（未启动真实浏览器）'],
-    screenshot: null, video: null, duration_ms: 5, error: '', extracted: null,
+    screenshot: null, video: null, trace: null, duration_ms: 5, error: '', extracted: null,
   }));
   return {
     status: 'success', steps: results, logs: ['模拟模式：未安装/未启动浏览器'],
-    screenshots: [], video: null, engine: 'simulated', simulated: true,
+    screenshots: [], video: null, trace: null, engine: 'simulated', simulated: true,
   };
 }
 
@@ -421,7 +462,7 @@ async function runSteps(opts) {
       result = await runPlaywright(opts);
     }
   } catch (e) {
-    result = { status: 'error', steps: [], logs: [], screenshots: [], video: null,
+    result = { status: 'error', steps: [], logs: [], screenshots: [], video: null, trace: null,
                engine, error: '执行异常: ' + String((e && e.message) || e).slice(0, 500) };
   }
   result.duration_ms = Date.now() - t0;

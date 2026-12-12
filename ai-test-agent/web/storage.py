@@ -107,7 +107,8 @@ class MinioStorage:
 def create_storage() -> Storage:
     if os.environ.get("MINIO_ENDPOINT"):
         return MinioStorage()
-    return LocalStorage()
+    root = os.environ.get("AI_TEST_STORAGE_DIR")
+    return LocalStorage(Path(root).expanduser() if root else _STORAGE_DIR)
 
 
 def random_key(prefix: str, suffix: str = "") -> str:

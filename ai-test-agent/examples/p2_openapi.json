@@ -1,0 +1,95 @@
+{
+  "openapi": "3.0.3",
+  "info": {"title": "P2 Scenario Demo API", "version": "p2-fixed-v1"},
+  "paths": {
+    "/api/v1/login": {
+      "post": {
+        "operationId": "login",
+        "summary": "用户登录并返回 token",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginRequest"}}}},
+        "responses": {
+          "200": {"description": "登录成功", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginResponse"}}}},
+          "401": {"description": "用户名或密码错误", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}}
+        }
+      }
+    },
+    "/api/v1/products": {
+      "post": {
+        "operationId": "createProduct",
+        "summary": "创建商品",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProductWriteRequest"}}}},
+        "responses": {
+          "201": {"description": "创建成功", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Product"}}}},
+          "422": {"description": "参数校验失败", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}}
+        }
+      }
+    },
+    "/api/v1/products/{product_id}": {
+      "parameters": [{"name": "product_id", "in": "path", "required": true, "schema": {"type": "integer"}}],
+      "get": {
+        "operationId": "getProduct",
+        "summary": "查询商品",
+        "responses": {
+          "200": {"description": "商品信息", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Product"}}}},
+          "404": {"description": "商品不存在", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}}
+        }
+      },
+      "put": {
+        "operationId": "updateProduct",
+        "summary": "更新商品",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProductWriteRequest"}}}},
+        "responses": {
+          "200": {"description": "更新成功", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Product"}}}},
+          "404": {"description": "商品不存在", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}},
+          "422": {"description": "参数校验失败", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}}
+        }
+      },
+      "delete": {
+        "operationId": "deleteProduct",
+        "summary": "删除商品",
+        "responses": {"204": {"description": "删除成功"}, "404": {"description": "商品不存在"}}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "LoginRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["username", "password"],
+        "properties": {"username": {"type": "string"}, "password": {"type": "string"}}
+      },
+      "LoginResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "user"],
+        "properties": {"token": {"type": "string"}, "user": {"type": "string"}}
+      },
+      "ProductWriteRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "price"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 100},
+          "price": {"type": "number", "exclusiveMinimum": true, "minimum": 0, "maximum": 999999}
+        }
+      },
+      "Product": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "price"],
+        "properties": {
+          "id": {"type": "integer"},
+          "name": {"type": "string"},
+          "price": {"type": "number"},
+          "created_at": {"type": "number"}
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {"detail": {"type": "string"}}
+      }
+    }
+  }
+}

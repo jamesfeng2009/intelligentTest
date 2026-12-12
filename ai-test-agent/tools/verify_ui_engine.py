@@ -18,6 +18,7 @@ from pathlib import Path
 
 # ui_service 指向死端口，确保降级分支确定性触发
 os.environ["AI_TEST_UI_SERVICE_URL"] = "http://127.0.0.1:1"
+os.environ["AI_TEST_DISABLE_SCHEDULER"] = "1"  # 离线引擎测试不应启动后台调度器或触碰开发库
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))

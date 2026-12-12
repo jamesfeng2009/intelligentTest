@@ -126,10 +126,14 @@ class Orchestrator:
         )
         user = f"{self.task.requirement}\n\n【已解析需求条目】\n{item_summary or '（未能结构化解析，按原文处理）'}"
         raw = self.llm.chat_json(system, user)
-        # schema 校验兜底：scope 必须是合法集合
-        scope = [s for s in raw.get("scope", ["api"]) if s in ("ui", "api", "whitebox", "functional", "security")]
+        # 用户显式选择的任务范围是硬约束，LLM 只能在该范围内细化，不能自行扩大。
+        allowed_scope = set(self.task.test_scope or [])
+        scope = [s for s in raw.get("scope", ["api"])
+                 if s in ("ui", "api", "whitebox", "functional", "security")
+                 and (not allowed_scope or s in allowed_scope)]
         if not scope:
-            scope = ["api"]
+            scope = [s for s in (self.task.test_scope or [])
+                     if s in ("ui", "api", "whitebox", "functional", "security")] or ["api"]
         plan = TestPlan(
             scope=scope,
             strategy=raw.get("strategy", ""),
@@ -168,10 +172,16 @@ class Orchestrator:
             cfg = cfgs.get(kind) or {}
             if cfg.get("enabled") is False:
                 log_event(logger, "agent_skipped", {"agent": kind, "reason": "disabled（agent_configs）"})
+                outputs[kind] = {"summary": "计划内 Agent 被禁用，未执行", "results": [{
+                    "name": f"{kind}:disabled", "agent": kind, "status": "blocked",
+                    "error": "Agent disabled（agent_configs）；计划范围未完成"}], "skipped": 1}
                 continue
             missing = [r for r in spec.requires if not check_requires(self.task, r)]
             if missing:
                 log_event(logger, "agent_skipped", {"agent": kind, "reason": f"缺少前置条件 {missing}"})
+                outputs[kind] = {"summary": "计划内 Agent 缺少前置条件，未执行", "results": [{
+                    "name": f"{kind}:missing_requirements", "agent": kind, "status": "blocked",
+                    "error": f"缺少前置条件: {', '.join(missing)}"}], "blocked": 1}
                 continue
             try:
                 if spec.state is not None:
@@ -223,7 +233,9 @@ class Orchestrator:
         gen = registry["functional"].entry(self.llm, self.artifacts).run(
             self.task, self._plan, rag_context=rag_context)
         if not gen.get("cases"):
-            return {"summary": gen.get("summary", "功能用例生成失败"), "cases": [], "results": []}
+            return {"summary": gen.get("summary", "功能用例生成失败"), "cases": [], "results": [{
+                "name": "functional:no_cases", "agent": "functional", "status": "blocked",
+                "error": "功能线未生成任何用例，计划范围未完成"}], "blocked": 1}
 
         # B 模型独立评审（横切质量门）：agent_configs 可停用
         review_cfg = cfgs.get("functional_reviewer") or {}
@@ -257,9 +269,21 @@ class Orchestrator:
             self.artifacts.write("functional_reviewer", "追溯矩阵", traceability, "json")
             self.artifacts.write("functional_reviewer", "追溯矩阵", render_traceability_md(traceability), "md")
 
+        # 功能线本身是“生成+评审”，不把生成用例数伪装成执行 passed；
+        # 但评审发现问题/评审异常必须形成 blocked，不能被其他 Agent 的通过项掩盖。
+        review_bad = str(rev.get("overall") or "pass") not in ("pass", "passed", "skipped") or any(
+            f.get("verdict") != "pass" for f in (rev.get("findings") or []) if isinstance(f, dict))
+        results = []
+        if review_bad:
+            results.append({
+                "name": "functional:case_review", "agent": "functional", "status": "blocked",
+                "category": "functional_review_required",
+                "error": str(rev.get("summary") or "功能用例评审未通过"),
+            })
         return {
             "summary": f"{gen['summary']}；{rev['summary']}",
-            "results": [],
+            "results": results,
+            "blocked": len(results),
             "cases": gen["cases"],
             "review": rev,
             "traceability": traceability,
@@ -270,8 +294,9 @@ class Orchestrator:
         from .api_tester import parse_openapi
 
         assert self.task is not None
-        spec_path = (self.task.meta.get("openapi_path")
-                     or str(Path(__file__).parent.parent / "examples" / "openapi_demo.yaml"))
+        spec_path = self.task.meta.get("openapi_path")
+        if not spec_path:
+            return []
         try:
             return parse_openapi(spec_path)
         except Exception as e:  # noqa: BLE001

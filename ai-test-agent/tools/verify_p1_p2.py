@@ -129,20 +129,24 @@ def main() -> None:
         assert "【知识库召回" in ctx
         print("      ✅ 命中子块均返回父块全文，RAG 上下文可注入")
 
-    # ---- 4. Chroma 后端 ----
-    os.environ["AI_TEST_VECTOR_STORE"] = "chroma"
-    with SessionLocal() as db:
-        from knowledge.vectorstore import create_vectorstore
-        store = create_vectorstore(db)
-        assert store.name == "chroma", f"期望 chroma，实际 {store.name}"
-        store.rebuild(db)   # 从 DB 回填（该库在 db 后端时入库未镜像）
-        from knowledge.retriever import retrieve
-        hits = retrieve(db, PROJECT_ID, "商品发布的价格校验规则", top_k=2,
-                        embedder=holder["embedder"])
-        assert hits, "chroma 后端检索不应为空"
-        for h in hits:
-            print(f"[P2-chroma] 命中 {h['source']} 相关度 {h['score']} 父块{len(h['parent_content'])}字符")
-    print("      ✅ Chroma 真实向量库检索可用")
+    # ---- 4. Chroma 后端（可选依赖；缺失必须显式 SKIP，不能冒充通过） ----
+    import importlib.util
+    if importlib.util.find_spec("chromadb") is None:
+        print("      ⚠️ SKIP Chroma 真实向量库：未安装可选依赖 chromadb；DB 后端已验证，Chroma 未验证")
+    else:
+        os.environ["AI_TEST_VECTOR_STORE"] = "chroma"
+        with SessionLocal() as db:
+            from knowledge.vectorstore import create_vectorstore
+            store = create_vectorstore(db)
+            assert store.name == "chroma", f"期望 chroma，实际 {store.name}"
+            store.rebuild(db)   # 从 DB 回填（该库在 db 后端时入库未镜像）
+            from knowledge.retriever import retrieve
+            hits = retrieve(db, PROJECT_ID, "商品发布的价格校验规则", top_k=2,
+                            embedder=holder["embedder"])
+            assert hits, "chroma 后端检索不应为空"
+            for h in hits:
+                print(f"[P2-chroma] 命中 {h['source']} 相关度 {h['score']} 父块{len(h['parent_content'])}字符")
+        print("      ✅ Chroma 真实向量库检索可用")
 
     # ---- 5. 追溯矩阵（需求条目 ↔ 功能用例） ----
     cases = [

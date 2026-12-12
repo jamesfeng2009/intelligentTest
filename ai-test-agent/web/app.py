@@ -8,10 +8,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DataError, StatementError
 from sqlalchemy.orm import Session
 
 from .db import get_session, init_db
@@ -37,12 +40,50 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(_request: Request, exc: RequestValidationError):
+    # 路径/查询中的超大整数或非法 ID 是客户端输入错误，不能变成 500。
+    errors = exc.errors()
+    if any(x.get("type") in {"int_parsing", "int_type", "greater_than", "less_than"}
+           for x in errors):
+        return JSONResponse(status_code=400, content={"detail": "整数参数格式或范围非法"})
+    return JSONResponse(status_code=422, content={"detail": errors})
+
+
+@app.exception_handler(DataError)
+@app.exception_handler(OverflowError)
+async def _database_value_error(_request: Request, _exc: Exception):
+    # 不让超大数字/非法类型在驱动绑定阶段以 500 泄露 SQL 或堆栈。
+    return JSONResponse(status_code=400, content={"detail": "请求字段超出数据库允许范围"})
+
+
+@app.exception_handler(StatementError)
+async def _database_statement_error(_request: Request, exc: StatementError):
+    if isinstance(exc.orig, (OverflowError, ValueError, TypeError)):
+        return JSONResponse(status_code=400, content={"detail": "请求字段超出数据库允许范围"})
+    raise exc
+
+
 @app.on_event("startup")
 def _startup() -> None:
     init_db()
     from . import queue
 
     queue.start_worker()
+    from ci.runner import recover_interrupted_runs, start_recovery_monitor
+    from .db import SessionLocal
+
+    db = SessionLocal()
+    try:
+        # 新进程没有旧 worker；无 owner/旧心跳批次必须先收口，不能永久 queued/running。
+        recover_interrupted_runs(db, startup=True)
+    except Exception:  # noqa: BLE001  启动不能因单次回收失败而完全不可用，监控会继续重试
+        import logging
+        logging.getLogger("ai_test.ci").warning("ci startup recovery failed", exc_info=True)
+        db.rollback()
+    finally:
+        db.close()
+    start_recovery_monitor()
 
 
 @app.get("/api/health")
@@ -103,13 +144,7 @@ for _mi in pkgutil.iter_modules(_routers_pkg.__path__):
 _storage = create_storage()
 
 
-@app.get("/storage/{key:path}")
-def storage_get(key: str):
-    data = _storage.get(key)
-    if data is None:
-        raise HTTPException(404, "产物不存在")
-    ctype = "image/png" if key.endswith(".png") else ("text/markdown" if key.endswith(".md") else "application/octet-stream")
-    return Response(content=data, media_type=ctype)
+# 证据文件不提供匿名路径；使用按 run/project 授权的 media/artifact 下载接口。
 
 
 # 前端静态托管（12 页面 SPA）

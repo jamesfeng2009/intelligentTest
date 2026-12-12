@@ -19,8 +19,12 @@ window.ReviewPage = {
         <h4 style="margin:0 0 8px">多人评审：用例评论 / 回复（P2-3）</h4>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <input id="rc-case" class="ipt" style="width:110px" placeholder="用例ID" type="number">
-          <select id="rc-type" class="ipt" style="width:120px">
-            <option value="functional">功能</option><option value="api">API</option><option value="ui">UI</option>
+          <select id="rc-type" class="ipt" style="width:150px">
+            <option value="functional">功能用例（旧）</option>
+            <option value="api_case">API 资产（新）</option>
+            <option value="ui_case">UI 资产（新）</option>
+            <option value="api">API 用例（旧）</option>
+            <option value="ui">UI 用例（旧）</option>
           </select>
           <select id="rc-tpl" class="ipt" style="width:160px">
             <option value="">不使用模板</option>

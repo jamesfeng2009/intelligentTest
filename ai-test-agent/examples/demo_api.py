@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 import uuid
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Request, Response
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="Demo 电商服务", version="1.0.0")
@@ -25,6 +25,8 @@ USERS = {"admin": "123456"}
 # 内存商品表
 PRODUCTS: dict[int, dict] = {}
 _SEQ = [1000]
+# 仅供本地验收断言“确实创建/删除了哪个资源”，不通过公开响应暴露 ID。
+LIFECYCLE: dict[str, list[int]] = {"created": [], "deleted": []}
 
 
 class LoginReq(BaseModel):
@@ -43,11 +45,48 @@ def healthz():
 
 
 @app.post("/api/v1/login")
-def login(req: LoginReq):
+def login(req: LoginReq, response: Response):
     time.sleep(0.05)  # 模拟网络延迟
     if USERS.get(req.username) != req.password:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
-    return {"token": uuid.uuid4().hex, "user": req.username}
+    token = uuid.uuid4().hex
+    response.set_cookie("demo_session", token, httponly=True, samesite="lax", path="/")
+    return {"token": token, "user": req.username}
+
+
+@app.get("/api/v1/auth/whoami")
+def whoami(request: Request, authorization: str = Header(default=""), x_api_key: str = Header(default="")):
+    """验证 Bearer/API Key/Cookie 是否由真实客户端携带；不回显秘密。"""
+    token = ""
+    if authorization.startswith("Bearer "):
+        token = authorization[7:]
+    token = token or x_api_key or request.cookies.get("demo_session", "")
+    if not token:
+        raise HTTPException(status_code=401, detail="missing credentials")
+    return {"authenticated": True, "method": "bearer" if authorization else
+            "api_key" if x_api_key else "cookie"}
+
+
+@app.get("/api/v1/products")
+def list_products():
+    return {"items": list(PRODUCTS.values()), "total": len(PRODUCTS)}
+
+
+@app.get("/api/v1/echo")
+def echo_values(suite: str = "", case: str = "", link: str = "", run: str = "",
+                project: str = "", environment: str = "", x_source: str = Header(default=""),
+                x_node: str = Header(default="")):
+    """验证变量/Header 优先级；不回显 Authorization、Cookie 或密钥。"""
+    return {"suite": suite, "case": case, "link": link, "run": run,
+            "project": project, "environment": environment,
+            "x_source": x_source, "x_node": x_node}
+
+
+@app.get("/api/v1/slow")
+def slow(seconds: float = 2):
+    """仅用于超时/取消故障注入验收。"""
+    time.sleep(min(max(seconds, 0), 10))
+    return {"slept": seconds}
 
 
 @app.post("/api/v1/products", status_code=201)
@@ -55,6 +94,7 @@ def create_product(req: ProductReq):
     _SEQ[0] += 1
     pid = _SEQ[0]
     PRODUCTS[pid] = {"id": pid, "name": req.name, "price": req.price, "created_at": time.time()}
+    LIFECYCLE["created"].append(pid)
     return PRODUCTS[pid]
 
 
@@ -79,4 +119,5 @@ def delete_product(product_id: int):
     if product_id not in PRODUCTS:
         raise HTTPException(status_code=404, detail="商品不存在")
     del PRODUCTS[product_id]
+    LIFECYCLE["deleted"].append(product_id)
     return None

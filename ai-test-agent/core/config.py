@@ -61,7 +61,9 @@ class Settings:
 
     # --- 路径 ---
     artifacts_dir: Path = field(
-        default_factory=lambda: Path(_env("AI_TEST_ARTIFACTS", str(PROJECT_ROOT / "artifacts")))
+        default_factory=lambda: Path(_env(
+            "AI_TEST_ARTIFACTS",
+            os.environ.get("AI_TEST_STORAGE_DIR") or str(PROJECT_ROOT / "data" / "storage")))
     )
 
     # --- 护栏默认值 ---

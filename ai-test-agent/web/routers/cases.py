@@ -14,7 +14,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..db import get_session
-from ..models import Project, Task, TestCase
+from ..api_assets import accessible_project_ids, get_owned, require_project
+from ..models import Repository, Task, TestCase
 from ..schemas import CaseBatchIn, TestCaseIn, TestCaseOut, TestCaseUpdateIn
 from .auth import get_current_user, require_role
 
@@ -66,8 +67,12 @@ def list_cases(project_id: int | None = None, case_type: str | None = None,
                status: str | None = None, q: str | None = None,
                db: Session = Depends(get_session), user: dict = Depends(require_role("task", "r"))):
     query = db.query(TestCase).order_by(TestCase.id.desc())
-    if project_id:
+    if project_id is not None:
+        require_project(db, project_id, user=user)
         query = query.filter_by(project_id=project_id)
+    elif user.get("role") != "admin":
+        allowed = accessible_project_ids(db, user)
+        query = query.filter(TestCase.project_id.in_(allowed))
     if case_type:
         query = query.filter_by(case_type=case_type)
     if status:
@@ -82,8 +87,7 @@ def list_cases(project_id: int | None = None, case_type: str | None = None,
 @router.post("/cases", response_model=TestCaseOut, status_code=201)
 def create_case(body: TestCaseIn, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
-    if db.get(Project, body.project_id) is None:
-        raise HTTPException(404, "项目不存在")
+    require_project(db, body.project_id, write=True, user=user)
     if not body.title.strip():
         raise HTTPException(400, "用例标题必填")
     c = TestCase(**body.model_dump())
@@ -97,11 +101,12 @@ def create_case(body: TestCaseIn, db: Session = Depends(get_session),
 @router.put("/cases/{case_id}", response_model=TestCaseOut)
 def update_case(case_id: int, body: TestCaseUpdateIn, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
-    c = db.get(TestCase, case_id)
-    if c is None:
-        raise HTTPException(404, "用例不存在")
+    c = get_owned(db, TestCase, case_id, label="用例", write=True, user=user)
+    changes = body.model_dump(exclude_unset=True, exclude_none=True)
+    if changes.get("project_id") not in (None, c.project_id):
+        require_project(db, changes["project_id"], write=True, user=user)
     # 仅更新显式提供的字段（Pydantic 已做类型校验）
-    for k, v in body.model_dump(exclude_unset=True, exclude_none=True).items():
+    for k, v in changes.items():
         setattr(c, k, v)
     c.updated_at = datetime.now()
     db.commit()
@@ -112,9 +117,7 @@ def update_case(case_id: int, body: TestCaseUpdateIn, db: Session = Depends(get_
 @router.delete("/cases/{case_id}", status_code=204)
 def delete_case(case_id: int, db: Session = Depends(get_session),
                 user: dict = Depends(require_role("task", "w"))):
-    c = db.get(TestCase, case_id)
-    if c is None:
-        raise HTTPException(404, "用例不存在")
+    c = get_owned(db, TestCase, case_id, label="用例", write=True, user=user)
     db.delete(c)
     db.commit()
 
@@ -126,13 +129,14 @@ def collect_cases(body: CaseBatchIn, db: Session = Depends(get_session),
     project_id = body.project_id
     repo_id = body.repo_id
     if body.task_id:
-        task_row = db.get(Task, body.task_id)
-        if task_row is None:
-            raise HTTPException(404, "任务不存在")
+        task_row = get_owned(db, Task, body.task_id, label="任务", user=user)
         project_id = project_id or task_row.project_id
         repo_id = repo_id if repo_id is not None else task_row.repo_id
     if not project_id:
         raise HTTPException(400, "缺少 project_id 或 task_id")
+    require_project(db, project_id, write=True, user=user)
+    if repo_id:
+        get_owned(db, Repository, int(repo_id), int(project_id), label="仓库", write=True, user=user)
 
     created = 0
     for raw in body.cases:

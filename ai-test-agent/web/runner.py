@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -48,7 +49,9 @@ def _start_demo_api() -> subprocess.Popen | None:
     return subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "examples.demo_api:app", "--port", "8100", "--log-level", "warning"],
         cwd=str(PROJECT),
-        start_new_session=True,  # 独立进程组：退出时按组清理，避免孤儿残留
+        # 与任务 worker 同进程组：队列强杀 worker 时不会留下孤儿服务；
+        # _stop 仅在子进程确实是组长时按组清理，避免误杀 worker 自身。
+        start_new_session=False,
     )
 
 
@@ -56,7 +59,7 @@ def _start_demo_ui() -> subprocess.Popen | None:
     return subprocess.Popen(
         [sys.executable, "-m", "http.server", "8080", "--directory", "examples/demo_ui"],
         cwd=str(PROJECT),
-        start_new_session=True,
+        start_new_session=False,
     )
 
 
@@ -68,7 +71,7 @@ def _start_ui_service() -> subprocess.Popen | None:
     return subprocess.Popen(
         ["node", "server.js"], cwd=str(node),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        start_new_session=False,
     )
 
 
@@ -79,19 +82,21 @@ def _stop(proc: subprocess.Popen | None) -> None:
     import os
 
     pgid = None
+    is_group_leader = False
     try:
         pgid = os.getpgid(proc.pid)
+        is_group_leader = pgid == proc.pid
     except Exception:  # noqa: BLE001 进程已退出则无需清理
         pass
     try:
-        if pgid is not None:
+        if pgid is not None and is_group_leader:
             os.killpg(pgid, signal.SIGTERM)
         else:
-            proc.send_signal(signal.SIGTERM)
+            proc.terminate()
         proc.wait(timeout=5)
-    except Exception:  # noqa: BLE001 SIGTERM 超时 → 进程组强杀
+    except Exception:  # noqa: BLE001 SIGTERM 超时 → 强杀服务本身/其独立组
         try:
-            if pgid is not None:
+            if pgid is not None and is_group_leader:
                 os.killpg(pgid, signal.SIGKILL)
             else:
                 proc.kill()
@@ -116,11 +121,31 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
 
     api_proc = ui_proc = ui_service_proc = None
     try:
+        input_snapshot = dict(meta.get("input_snapshot") or {})
+        base_url = meta.get("base_url") or input_snapshot.get("base_url") or ""
+        spec_path = meta.get("openapi_path") or input_snapshot.get("openapi_path") or ""
+        use_demo_api = bool(meta.get("use_demo_api"))
+        if task_type in ("api", "orchestrator") and not base_url and not spec_path and not use_demo_api:
+            return _blocked_task("未提供 OpenAPI/Base URL，且未显式选择内置 demo；已阻断，避免误打默认地址", task_type)
+        if task_type in ("api", "orchestrator") and spec_path and not base_url and not use_demo_api:
+            return _blocked_task("已提供 OpenAPI，但未配置环境 Base URL；已阻断，请选择环境或填写被测地址", task_type)
+        runtime_headers, runtime_variables = {}, {}
         if task_type in ("api", "orchestrator"):
+            resolved = _resolve_task_runtime(meta, base_url)
+            if resolved.get("blocked"):
+                return _blocked_task(resolved["blocked"], task_type)
+            base_url = resolved.get("base_url") or base_url
+            runtime_headers = resolved.get("headers") or {}
+            runtime_variables = resolved.get("variables") or {}
+        if task_type in ("api", "orchestrator") and use_demo_api:
             api_proc = _start_demo_api()
-            base_url = meta.get("base_url") or "http://127.0.0.1:8100"
+            base_url = base_url or "http://127.0.0.1:8100"
             if api_proc:
                 _wait_ready(f"{base_url}/healthz")
+
+        # 仅故障注入验收使用：在被测服务启动后模拟 Agent 卡死，验证队列强杀不留孤儿。
+        if os.environ.get("AI_TEST_FAULT_SLEEP"):
+            time.sleep(float(os.environ["AI_TEST_FAULT_SLEEP"]))
 
         if task_type in ("ui", "orchestrator"):
             ui_proc = _start_demo_ui()
@@ -134,8 +159,12 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
             base_commit=meta.get("base_commit"),
             target_commit=meta.get("target_commit"),
             meta={
-                "base_url": meta.get("base_url") or "http://127.0.0.1:8100",
-                "openapi_path": str(PROJECT / "examples" / "openapi_demo.yaml"),
+                **meta,
+                "base_url": base_url,
+                "openapi_path": spec_path,
+                "input_snapshot": input_snapshot,
+                "auth_headers": runtime_headers,
+                "runtime_variables": runtime_variables,
                 "ui_base_url": meta.get("ui_base_url"),
             },
         )
@@ -143,11 +172,18 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
         if task_type == "orchestrator":
             from agents.orchestrator import Orchestrator
 
+            task.meta.update({
+                "base_url": base_url, "openapi_path": spec_path,
+                "environment_id": input_snapshot.get("environment_id"),
+                "auth_id": input_snapshot.get("auth_id"),
+                "endpoint_keys": input_snapshot.get("endpoint_keys") or meta.get("endpoint_keys") or [],
+                "input_snapshot": input_snapshot,
+            })
             out = Orchestrator(
                 auto_approve=True,
                 llm_overrides={"api_key": llm_api_key, "base_url": llm_base_url, "model": llm_model},
             ).run(task)
-            return _normalize_orchestrator_out(out, task)
+            return _normalize_orchestrator_out(out, task, meta)
         else:
             llm = create_llm(api_key_override=llm_api_key,
                              base_url_override=llm_base_url, model_override=llm_model)
@@ -157,8 +193,8 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
             if task_type == "api":
                 from agents.api_tester import APITester
 
-                result = APITester(llm, artifacts).run(task, plan, spec_path=meta.get("openapi_path"),
-                                                       base_url=meta.get("base_url") or "http://127.0.0.1:8100")
+                result = APITester(llm, artifacts).run(task, plan, spec_path=spec_path or None,
+                                                       base_url=base_url)
             elif task_type == "ui":
                 from agents.ui_tester import UITester
 
@@ -169,7 +205,7 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
                 from agents.functional_tester import FunctionalTester
                 from core.llm import create_llm
 
-                endpoints = parse_openapi(meta.get("openapi_path") or str(PROJECT / "examples" / "openapi_demo.yaml"))
+                endpoints = parse_openapi(spec_path or str(PROJECT / "examples" / "openapi_demo.yaml"))
                 gen = FunctionalTester(llm, artifacts).run(task, plan)
                 review_llm = create_llm(role="review", api_key_override=llm_api_key,
                                         base_url_override=llm_base_url, model_override=llm_model)   # B 模型
@@ -180,64 +216,145 @@ def run_task(requirement: str, task_type: str, meta: dict | None = None,
                 from agents.security_tester import SecurityTester
 
                 result = SecurityTester(llm, artifacts).run(task, plan,
-                                                            spec_path=meta.get("openapi_path") or str(PROJECT / "examples" / "openapi_demo.yaml"))
+                                                            spec_path=spec_path or str(PROJECT / "examples" / "openapi_demo.yaml"))
             else:  # whitebox
                 from agents.whitebox_tester import WhiteboxTester
 
                 result = WhiteboxTester(llm, artifacts).run(task, plan)
-            return _normalize_tester_out(result, task)
+            return _normalize_tester_out(result, task, meta)
     finally:
         _stop(api_proc)
         _stop(ui_proc)
         _stop(ui_service_proc)
 
 
-def _normalize_tester_out(result: dict, task: TestTask) -> dict:
-    """单线 Tester 结果 → 统一结构。"""
-    results = result.get("results", [])
-    passed = sum(1 for r in results if r.get("status") == "passed")
-    failed = sum(1 for r in results if r.get("status") == "failed")
-    total = len(results)
-    return {
-        "status": "done" if failed == 0 else "failed",
-        "summary": result.get("summary", f"{passed}/{total} 通过"),
-        "passed": passed,
-        "failed": failed,
-        "total": total,
-        "passed_rate": round(passed / total * 100, 2) if total else 0.0,
-        "results": results,
-        "detail": {k: v for k, v in result.items() if k not in ("results",)},
-        "artifacts_dir": getattr(task, "artifacts_dir", "") or "",
-    }
+def _resolve_task_runtime(meta: dict, base_url: str) -> dict:
+    """按任务项目解析环境/变量/鉴权；不修改或持久化 Task.meta。
+
+    已有 input_snapshot 的重试复用冻结的环境 ID/Base URL；密钥仍按 auth_id
+    从服务端当前密文解密，不把凭证写入快照。
+    """
+    from web.db import SessionLocal
+    from web import api_assets, models as m
+
+    snapshot = meta.get("input_snapshot") or {}
+    if snapshot:
+        base_url = snapshot.get("base_url") or base_url
+    db = SessionLocal()
+    try:
+        project_id = int(meta.get("_project_id") or meta.get("project_id") or 0)
+        env_id = int(snapshot.get("environment_id") or meta.get("environment_id") or 0)
+        auth_id = int(snapshot.get("auth_id") or meta.get("auth_id") or 0)
+        env_row = None
+        if env_id:
+            env_row = db.get(m.ApiEnvironment, env_id)
+            if env_row is None or (project_id and env_row.project_id != project_id):
+                return {"blocked": "任务引用的环境不存在或不属于当前项目"}
+        elif project_id:
+            env_row = db.query(m.ApiEnvironment).filter_by(project_id=project_id, is_default=True).first()
+        if env_row and not base_url:
+            base_url = env_row.base_url or ""
+        if snapshot.get("project_variables") is not None:
+            variables = dict(snapshot.get("project_variables") or {})
+        elif project_id:
+            pools = db.query(m.ApiVariablePool).filter_by(project_id=project_id).all()
+            variables = {r.key: r.value for r in pools if not r.environment_id}
+        if snapshot.get("variables") is not None:
+            variables.update(snapshot["variables"])
+        else:
+            variables.update(dict((env_row.variables if env_row else {}) or {}))
+        try:
+            variables = api_assets.resolve_variable_refs(db, project_id, variables)
+        except ValueError as exc:
+            return {"blocked": f"任务变量引用无效：{exc}"}
+        headers = dict((env_row.headers if env_row else {}) or {})
+        if auth_id:
+            auth = db.get(m.ApiAuthCredential, auth_id)
+            if auth is None or (project_id and auth.project_id != project_id):
+                return {"blocked": "任务引用的鉴权配置不存在或不属于当前项目"}
+            auth_headers = api_assets.resolve_auth_headers(auth, base_url, variables)
+            if auth_headers.get("error"):
+                return {"blocked": f"鉴权初始化失败：{auth_headers['error']}"}
+            headers.update(auth_headers.get("headers") or {})
+        return {"base_url": base_url, "headers": headers, "variables": variables}
+    finally:
+        db.close()
 
 
-def _normalize_orchestrator_out(out: dict, task: TestTask) -> dict:
-    """Orchestrator 结果 → 统一结构。"""
-    results: dict = out.get("results", {})
-    agg = {"passed": 0, "failed": 0, "total": 0}
-    for kind, v in results.items():
-        if not isinstance(v, dict):
+def _blocked_task(message: str, task_type: str) -> dict:
+    from web.execution import apply_gate, summarize
+    normalized = apply_gate(summarize([{"name": "input_config", "status": "blocked", "error": message}]))
+    normalized["summary"] = message
+    normalized["detail"] = {"reason_code": "invalid_task_input", "task_type": task_type}
+    return normalized
+
+
+def _task_gate_config(meta: dict | None) -> dict:
+    meta = meta or {}
+    return ((meta.get("input_snapshot") or {}).get("gate") or meta.get("gate") or {})
+
+
+def _normalize_tester_out(result: dict, task: TestTask, meta: dict | None = None) -> dict:
+    """单线 Tester 结果 → 统一结构（error/timeout 不假绿）。"""
+    from web.execution import apply_gate, summarize
+
+    summary = summarize(result.get("results", []))
+    display_results = result.get("results", [])
+    if result.get("error") and not result.get("results"):
+        summary = summarize([], fatal_error=str(result["error"]))
+        display_results = summary["results"]
+    if summary["execution_status"] == "passed":
+        summary["summary"] = result.get("summary") or f"{summary['passed']}/{summary['total']} 通过"
+    else:
+        summary["summary"] = (
+            f"{summary['passed']}/{summary['total']} 通过；"
+            f"失败 {summary['failed']}、错误 {summary['error']}、超时 {summary['timeout']}、"
+            f"跳过 {summary['skipped']}、阻断 {summary['blocked']}"
+        )
+    summary["results"] = display_results
+    summary["detail"] = {k: v for k, v in result.items() if k not in ("results",)}
+    summary["artifacts_dir"] = getattr(task, "artifacts_dir", "") or ""
+    return apply_gate(summary, config=_task_gate_config(meta))
+
+
+def _normalize_orchestrator_out(out: dict, task: TestTask, meta: dict | None = None) -> dict:
+    """Orchestrator 结果 → 统一结构，保留按 Agent 分组的同时汇总异常。"""
+    from web.execution import apply_gate, summarize
+
+    raw_results = out.get("results", {})
+    summary = summarize(raw_results)
+    if str(out.get("status", "")).lower() in ("failed", "error", "timeout", "cancelled", "rejected"):
+        if summary["execution_status"] == "passed":
+            summary = summarize([], fatal_error=f"Orchestrator 终态为 {out.get('status')}",
+                                cancelled=str(out.get("status")).lower() in ("timeout", "cancelled"))
+    if summary["execution_status"] == "passed" and str(out.get("status", "")).lower() != "done":
+        summary["status"] = "failed"
+        summary["execution_status"] = "blocked"
+    summary["summary"] = (
+        f"api/ui/whitebox 共 {summary['passed']}/{summary['total']} 通过；"
+        f"失败 {summary['failed']}、错误 {summary['error']}、超时 {summary['timeout']}、"
+        f"跳过 {summary['skipped']}、阻断 {summary['blocked']}"
+    )
+    grouped_results: dict[str, dict] = {}
+    for kind, value in raw_results.items():
+        if isinstance(value, dict):
+            grouped = dict(value)
+            grouped["results"] = list(value.get("results") or [])
+            grouped_results[str(kind)] = grouped
+        else:
+            grouped_results[str(kind)] = {"results": [], "value": value}
+    for item in summary["results"]:
+        if not item.get("synthetic"):
             continue
-        items = v.get("results", [])
-        passed = sum(1 for r in items if r.get("status") == "passed")
-        failed = sum(1 for r in items if r.get("status") == "failed")
-        agg["passed"] += passed
-        agg["failed"] += failed
-        agg["total"] += len(items)
-    total = agg["total"]
-    return {
-        "status": "done" if out.get("status") == "DONE" else ("failed" if out.get("status") == "FAILED" else out.get("status", "done")),
-        "summary": f"api/ui/whitebox 共 {agg['passed']}/{total} 通过" if total else out.get("status", "done"),
-        "passed": agg["passed"],
-        "failed": agg["failed"],
-        "total": total,
-        "passed_rate": round(agg["passed"] / total * 100, 2) if total else 0.0,
-        "results": results,
-        "detail": {"report": out.get("report", ""), "state": out.get("state", "")},
-        "artifacts_dir": getattr(task, "artifacts_dir", "") or "",
-        "trace": out.get("trace", []),
-        "approvals": out.get("approvals", []),  # 审批决议持久化（交付链路/效能分析的数据源）
-    }
+        kind = str(item.get("agent") or "_runner")
+        grouped = grouped_results.setdefault(kind, {"results": []})
+        grouped.setdefault("results", []).append(item)
+    summary["results"] = grouped_results
+    summary["detail"] = {"report": out.get("report", ""), "state": out.get("state", "")}
+    summary["artifacts_dir"] = getattr(task, "artifacts_dir", "") or ""
+    summary["trace"] = out.get("trace", [])
+    summary["approvals"] = out.get("approvals", [])
+    return apply_gate(summary, config=_task_gate_config(meta))
 
 
 def persist_report(db, task_row, normalized: dict, report_type: str) -> None:
@@ -260,7 +377,8 @@ def persist_report(db, task_row, normalized: dict, report_type: str) -> None:
         failed=normalized.get("failed", 0),
         total=normalized.get("total", 0),
         passed_rate=normalized.get("passed_rate", 0.0),
-        detail=normalized.get("detail", {}),
+        detail={**(normalized.get("detail") or {}), "gate": normalized.get("gate") or {},
+                "execution_status": normalized.get("status"), "result": normalized},
         artifact_paths=[normalized.get("artifacts_dir", "")],
     )
     db.add(report)

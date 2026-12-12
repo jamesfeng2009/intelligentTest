@@ -101,7 +101,7 @@ async def main() -> int:
 
     events: list[dict] = []
     async def emit(ev): events.append(ev)
-    eng = HermesEngine(llm, db, "u1", pid, registry=slow_reg, emit=emit,
+    eng = HermesEngine(llm, db, "u1", pid, role="admin", registry=slow_reg, emit=emit,
                        timeouts={"first_response": 5, "stream_gap": 5, "tool": 0.2, "overall": 5})
     try:
         await eng.run("跑慢工具")
@@ -117,7 +117,7 @@ async def main() -> int:
         _t.sleep(2.0)
         return {"content": "done", "tool_calls": []}
     llm.chat_with_tools = hang  # type: ignore
-    eng2 = HermesEngine(llm, db, "u1", pid, registry=slow_reg, emit=emit,
+    eng2 = HermesEngine(llm, db, "u1", pid, role="admin", registry=slow_reg, emit=emit,
                         timeouts={"first_response": 5, "stream_gap": 5, "tool": 1, "overall": 0.3})
     timed_out = False
     try:
@@ -133,7 +133,7 @@ async def main() -> int:
     confirm_events: list[dict] = []
     async def emit2(ev): confirm_events.append(ev)
     # 直接调 engine 的写工具提案路径
-    eng3 = HermesEngine(llm2, db, "u2", pid, emit=emit2)
+    eng3 = HermesEngine(llm2, db, "u2", pid, role="admin", emit=emit2)
     res = await eng3._propose_write("run_suite", {"target_type": "api_case", "target_id": api_id})
     check("写工具：草稿态 pending_approval", res.get("status") == "pending_approval", str(res))
     pa_id = res.get("pending_action_id")
@@ -141,15 +141,23 @@ async def main() -> int:
     check("写工具：落 PendingAction(draft) 且接 approvals 四门",
           row is not None and row.status == "draft" and eng3.approvals.pending_points() == ["计划审批"],
           str(row))
-    exe = await execute_pending_action(db, pa_id)
+    from agents.hermes import tools as hermes_tools
+    original_api_run = hermes_tools._rc._do_api_run
+    hermes_tools._rc._do_api_run = lambda _db, _cid, **_kwargs: {
+        "status": "passed", "total": 1, "passed": 1, "failed": 0,
+        "error": 0, "timeout": 0, "blocked": 0, "steps": []}
+    try:
+        exe = await execute_pending_action(db, pa_id, user={"username": "u2", "role": "admin"})
+    finally:
+        hermes_tools._rc._do_api_run = original_api_run
     row = db.get(m.PendingAction, pa_id)
-    check("写工具：approve 后落 executed", row.status == "executed" and exe.get("ok"),
+    check("写工具：approve 后落 executed（引擎边界替身）", row.status == "executed" and exe.get("ok"),
           f"status={row.status} res={exe}")
     db.close()
 
     # reject 路径
     db = SessionLocal()
-    eng4 = HermesEngine(MockLLM(), db, "u3", pid)
+    eng4 = HermesEngine(MockLLM(), db, "u3", pid, role="admin")
     r2 = await eng4._propose_write("create_defect", {"title": "x"})
     rej = reject_pending_action(db, r2["pending_action_id"])
     check("写工具：reject 落 rejected", rej["status"] == "rejected")
@@ -173,7 +181,7 @@ async def main() -> int:
     llm3 = MockLLM()
     ev: list[dict] = []
     async def emit3(x): ev.append(x)
-    eng5 = HermesEngine(llm3, db, "u4", pid, emit=emit3,
+    eng5 = HermesEngine(llm3, db, "u4", pid, role="admin", emit=emit3,
                         timeouts={"first_response": 5, "stream_gap": 5, "tool": 5, "overall": 30})
     final = await eng5.run("帮我查项目、拉用例、检索PRD并评审打分，跑一下套件，然后记住这个结论")
     called = [e["name"] for e in ev if e.get("type") == "tool_call"]

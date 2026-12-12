@@ -131,7 +131,8 @@ def require_role(module: str, access: str = "r"):
         if perm is None or access not in perm:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                                 detail=f"{role} 无 {module}:{access} 权限")
-        return user
+        # 全局模块写权限不等于项目内写权限；api_assets 据此再校验 ProjectMember。
+        return {**user, "_access": access}
     return _dep
 
 

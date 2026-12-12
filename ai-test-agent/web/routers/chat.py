@@ -17,8 +17,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy.orm import Session
 
+from .. import api_assets
 from ..db import get_session
-from ..models import ChatMemory, ChatSession, McpServer, PendingAction
+from ..models import ChatMemory, ChatSession, McpServer, PendingAction, Project
 from . import auth
 
 router = APIRouter()
@@ -56,27 +57,39 @@ def list_sessions(db: Session = Depends(get_session), user: dict = Depends(auth.
 @router.post("/chat/sessions", status_code=201)
 def create_session(body: dict, db: Session = Depends(get_session),
                    user: dict = Depends(auth.get_current_user)):
-    s = ChatSession(user_id=user["username"], project_id=body.get("project_id"),
+    project_id = api_assets.body_int(body, "project_id") or None
+    if project_id is not None:
+        from ..api_assets import require_project
+        require_project(db, project_id, user=user)
+    s = ChatSession(user_id=user["username"], project_id=project_id,
                     title=(body.get("title") or "新会话")[:200], messages=[])
     db.add(s); db.commit(); db.refresh(s)
     return _session_dict(s)
 
 
-@router.get("/chat/sessions/{sid}")
-def get_session(sid: int, db: Session = Depends(get_session),
-                user: dict = Depends(auth.get_current_user)):
+def _owned_chat_session(db: Session, sid: int, user: dict, *, write: bool = False):
     s = db.get(ChatSession, sid)
     if s is None or s.user_id != user["username"]:
         raise HTTPException(404, "会话不存在")
+    if s.project_id:
+        from ..api_assets import can_access_project
+        project = db.get(Project, s.project_id)
+        if project is None or not can_access_project(db, project, user=user, write=write):
+            raise HTTPException(404, "会话不存在")
+    return s
+
+
+@router.get("/chat/sessions/{sid}")
+def get_chat_session(sid: int, db: Session = Depends(get_session),
+                     user: dict = Depends(auth.get_current_user)):
+    s = _owned_chat_session(db, sid, user)
     return _session_dict(s)
 
 
 @router.delete("/chat/sessions/{sid}", status_code=204)
 def delete_session(sid: int, db: Session = Depends(get_session),
                    user: dict = Depends(auth.get_current_user)):
-    s = db.get(ChatSession, sid)
-    if s is None or s.user_id != user["username"]:
-        raise HTTPException(404, "会话不存在")
+    s = _owned_chat_session(db, sid, user, write=True)
     db.delete(s); db.commit()
 
 
@@ -88,7 +101,7 @@ async def approve_action(action_id: int, db: Session = Depends(get_session),
     action = db.get(PendingAction, action_id)
     if action is None or action.user_id != user["username"]:
         raise HTTPException(404, "待办动作不存在")
-    return await execute_pending_action(db, action_id)
+    return await execute_pending_action(db, action_id, user=user)
 
 
 @router.post("/chat/pending-actions/{action_id}/reject")
@@ -98,7 +111,17 @@ def reject_action(action_id: int, db: Session = Depends(get_session),
     action = db.get(PendingAction, action_id)
     if action is None or action.user_id != user["username"]:
         raise HTTPException(404, "待办动作不存在")
-    return reject_pending_action(db, action_id)
+    if action.project_id:
+        from ..api_assets import can_access_project
+        project = db.get(Project, action.project_id)
+        if project is None or not can_access_project(db, project, user=user, write=True):
+            raise HTTPException(404, "待办动作不存在")
+    result = reject_pending_action(db, action_id)
+    if result.get("error") == "not_found":
+        raise HTTPException(404, "待办动作不存在")
+    if result.get("error") == "bad_state":
+        raise HTTPException(409, result.get("message") or "动作已处理")
+    return result
 
 
 @router.get("/chat/pending-actions")
@@ -106,9 +129,17 @@ def list_pending(db: Session = Depends(get_session),
                  user: dict = Depends(auth.get_current_user)):
     rows = (db.query(PendingAction).filter_by(user_id=user["username"], status="draft")
             .order_by(PendingAction.id.desc()).all())
+    from ..api_assets import can_access_project
+    visible = []
+    for a in rows:
+        if a.project_id:
+            project = db.get(Project, a.project_id)
+            if project is None or not can_access_project(db, project, user=user):
+                continue
+        visible.append(a)
     return [{"id": a.id, "tool_name": a.tool_name, "args": a.args,
              "status": a.status, "created_at": a.created_at.isoformat() if a.created_at else ""}
-            for a in rows]
+            for a in visible]
 
 
 # ------------------------------------------------------------------ MCP 热加载
@@ -127,25 +158,33 @@ def _validate_mcp_config(body: dict) -> tuple[bool, str, dict]:
     return True, "ok", {"transport": transport}
 
 
-@router.post("/mcp/test-connection")
-def test_mcp_connection(body: dict):
-    """连接测试：stdio 不可被子进程探测时做配置校验并标注 mock；sse/http 用 GET 探测。"""
+def _test_mcp_connection(body: dict):
+    """内部连接测试；调用方必须已完成管理员鉴权。"""
     ok, msg, meta = _validate_mcp_config(body)
     if not ok:
         return {"ok": False, "reason": msg, "degraded": True}
     transport = meta["transport"]
     if transport == "stdio":
-        # 子进程探测真实 server 不可靠（环境/依赖差异）：配置级校验通过即视为"配置合法(mock)"
         return {"ok": True, "probe": "config_only", "mock": True,
                 "message": "stdio 配置合法；真实进程探测以 mock 标注（不阻断保存）"}
     try:
         import requests
+        from ..api_specs import ensure_public_http_url
         ep = str(body.get("endpoint", ""))
-        resp = requests.get(ep, timeout=float(body.get("probe_timeout", 5)))
+        ensure_public_http_url(ep)
+        resp = requests.get(ep, timeout=min(float(body.get("probe_timeout", 5)), 10),
+                            allow_redirects=False)
         return {"ok": resp.status_code < 500, "probe": "http_get",
                 "status_code": resp.status_code}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "probe": "http_get", "degraded": True, "reason": f"{type(e).__name__}: {e}"}
+
+
+@router.post("/mcp/test-connection")
+def test_mcp_connection(body: dict, user: dict = Depends(auth.get_current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可测试全局 MCP 连接")
+    return _test_mcp_connection(body)
 
 
 def _mount_server(db: Session, row: McpServer) -> None:
@@ -161,6 +200,8 @@ def _mount_server(db: Session, row: McpServer) -> None:
 
 @router.get("/mcp/servers")
 def list_mcp(db: Session = Depends(get_session), user: dict = Depends(auth.get_current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可查看全局 MCP 配置")
     rows = db.query(McpServer).order_by(McpServer.id.desc()).all()
     return [{"id": r.id, "name": r.name, "transport": r.transport, "endpoint": r.endpoint,
              "enabled": r.enabled, "last_status": r.last_status, "config": r.config} for r in rows]
@@ -169,10 +210,12 @@ def list_mcp(db: Session = Depends(get_session), user: dict = Depends(auth.get_c
 @router.post("/mcp/servers", status_code=201)
 async def create_mcp(body: dict, db: Session = Depends(get_session),
                      user: dict = Depends(auth.get_current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可配置全局 MCP")
     ok, msg, _ = _validate_mcp_config(body)
     if not ok:
         raise HTTPException(422, msg)
-    probe = test_mcp_connection(body)
+    probe = _test_mcp_connection(body)
     row = McpServer(
         name=body["name"], transport=body.get("transport", "stdio"),
         endpoint=body.get("endpoint", ""), config=body.get("config") or {},
@@ -187,6 +230,8 @@ async def create_mcp(body: dict, db: Session = Depends(get_session),
 @router.delete("/mcp/servers/{mid}", status_code=204)
 def delete_mcp(mid: int, db: Session = Depends(get_session),
                user: dict = Depends(auth.get_current_user)):
+    if user.get("role") != "admin":
+        raise HTTPException(403, "仅管理员可删除全局 MCP")
     from agents.hermes.tools import DEFAULT_REGISTRY
     row = db.get(McpServer, mid)
     if row is None:
@@ -206,12 +251,32 @@ async def chat_ws(websocket: WebSocket):
         return
     await websocket.accept()
 
-    session_id = int(websocket.query_params.get("session_id") or 0)
-    project_id = websocket.query_params.get("project_id")
-    project_id = int(project_id) if project_id not in (None, "", "null") else None
+    try:
+        session_id = api_assets.parse_int(websocket.query_params.get("session_id") or 0,
+                                          "session_id")
+        raw_project_id = websocket.query_params.get("project_id")
+        project_id = (api_assets.parse_int(raw_project_id, "project_id")
+                      if raw_project_id not in (None, "", "null") else None)
+    except HTTPException:
+        await websocket.close(code=4400)
+        return
     username = user["username"]
 
     db = next(get_session())
+    if session_id:
+        session = db.get(ChatSession, session_id)
+        if session is None or session.user_id != username:
+            db.close()
+            await websocket.close(code=4404)
+            return
+        project_id = session.project_id or project_id
+    if project_id is not None and user.get("role") != "admin":
+        from ..api_assets import can_access_project
+        from ..models import Project
+        if not can_access_project(db, db.get(Project, project_id), user=user, write=False):
+            db.close()
+            await websocket.close(code=4404)
+            return
     interrupt = asyncio.Event()
     running: dict[str, asyncio.Task] = {}
 
@@ -251,7 +316,8 @@ async def chat_ws(websocket: WebSocket):
         stop_hb = asyncio.Event()
         hb_task = asyncio.create_task(_heartbeat(stop_hb))
         try:
-            engine = HermesEngine(llm, db, username, project_id, emit=_emit, interrupt=interrupt)
+            engine = HermesEngine(llm, db, username, project_id, role=user.get("role", ""),
+                                  emit=_emit, interrupt=interrupt)
             await _emit({"type": "thinking"})
             final = await engine.run(content, history=history)
         except asyncio.TimeoutError:

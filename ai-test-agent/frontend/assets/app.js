@@ -31,6 +31,7 @@ const EXTRA_PAGES = {
   'api-endpoints':{ title: '接口库' },
   'api-cases':    { title: 'API 用例' },
   'api-env':      { title: '环境与变量' },
+  'traceability': { title: '追溯矩阵' },
   'runs':         { title: '运行报告' },
   'schedules':    { title: '定时任务' },
   'notify':       { title: '通知中心' },
@@ -61,6 +62,19 @@ const App = {
     const text = await resp.text();
     if (!resp.ok) { let msg = text; try { msg = JSON.parse(text).detail || text; } catch (e) {} throw new Error(msg); }
     return text ? JSON.parse(text) : null;
+  },
+
+  async blob(path) {
+    const headers = {};
+    if (this.token) headers.Authorization = 'Bearer ' + this.token;
+    const resp = await fetch(API_BASE + path, { headers });
+    if (resp.status === 401) { this.logout(); throw new Error('未登录'); }
+    if (!resp.ok) {
+      let msg = `下载失败 (${resp.status})`;
+      try { const body = await resp.json(); msg = (body.detail && body.detail.message) || body.detail || msg; } catch (e) {}
+      throw new Error(msg);
+    }
+    return resp.blob();
   },
 
   async login() {
@@ -376,16 +390,24 @@ const App = {
   /* ============ 创建任务向导 ============ */
   async renderTaskNew(el) {
     try {
-      const [projects, repos] = await Promise.all([this.api('/api/projects'), this.api('/api/repos')]);
+      const [projects, repos] = await Promise.all([
+        this.api('/api/projects'), this.api('/api/repos')]);
+      const initialPid = projects[0]?.id || 0;
+      const [specs, envs, auths] = await Promise.all([
+        this.api('/api/api-specs?project_id=' + initialPid).catch(() => []),
+        this.api('/api/api-environments?project_id=' + initialPid).catch(() => []),
+        this.api('/api/api-auth-credentials?project_id=' + initialPid).catch(() => []),
+      ]);
+      this._taskSpecs = specs || []; this._taskEnvs = envs || []; this._taskAuths = auths || [];
       const psel = projects.map(p => `<option value="${p.id}">${this.esc(p.name)}</option>`).join('');
       const rsel = repos.map(r => `<option value="${r.id}">${this.esc(r.name)} (${this.esc(r.language)})</option>`).join('');
       el.innerHTML = `
         <div class="steps"><div class="step done">1 · 选择项目/仓库</div><div class="step done">2 · 配置任务</div><div class="step active">3 · 确认提交</div></div>
         <div class="card"><h3>任务向导</h3>
-          <div class="form-row"><label>项目</label><select id="tw-proj">${psel}</select></div>
+          <div class="form-row"><label>项目</label><select id="tw-proj" onchange="App.taskProjectChanged()">${psel}</select></div>
           <div class="form-row"><label>仓库（白盒分析路径）</label><select id="tw-repo">${rsel || '<option value="">（可选）</option>'}</select></div>
           <div class="form-row"><label>任务类型</label>
-            <select id="tw-type" onchange="App.wizardType()">
+            <select id="tw-type" onchange="App.taskTypeChanged()">
               <option value="orchestrator">总控全流程（API + UI + 白盒）</option>
               <option value="api">仅 API 测试</option>
               <option value="ui">仅 UI 测试（真实浏览器）</option>
@@ -402,6 +424,25 @@ const App = {
             <label style="margin-right:16px"><input type="checkbox" id="tw-s-ui" checked> UI</label>
             <label><input type="checkbox" id="tw-s-wb" checked> 白盒</label>
           </div></div>
+          <div id="tw-api-config" style="border:1px solid #dbeafe;background:#f8fbff;border-radius:8px;padding:10px;margin:10px 0">
+            <b>API 真实输入</b><span class="muted">留空则仅在显式选择 demo 时使用内置示例</span>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">
+              <label style="flex:2">OpenAPI 规格<select id="tw-spec" class="ipt" onchange="App.taskSpecChanged()">
+                <option value="0">不使用规格（按任务默认）</option>
+                ${(specs||[]).map(s=>`<option value="${s.id}">#${s.id} ${this.esc(s.name)} (${s.endpoint_count})</option>`).join('')}
+              </select></label>
+              <label style="flex:1">上传规格<input id="tw-spec-file" class="ipt" type="file" accept=".json,.yaml,.yml"></label>
+              <label style="flex:1">环境<select id="tw-env" class="ipt"><option value="0">手动 Base URL</option>
+                ${(envs||[]).map(e=>`<option value="${e.id}">${this.esc(e.name)}</option>`).join('')}</select></label>
+              <label style="flex:1">鉴权<select id="tw-auth" class="ipt"><option value="0">不额外注入</option>
+                ${(auths||[]).map(a=>`<option value="${a.id}">${this.esc(a.name)}</option>`).join('')}</select></label>
+            </div>
+            <div class="form-row"><label>Base URL（覆盖环境）</label><input id="tw-base-url" class="ipt" placeholder="https://test.example.com"></div>
+            <label class="hint"><input id="tw-use-demo" type="checkbox"> 无真实环境时启动内置 demo（仅用于功能验收）</label>
+            <div style="margin:6px 0"><button type="button" class="btn ghost small" onclick="App.uploadTaskSpec()">解析并保存上传规格</button></div>
+            <div id="tw-endpoints" class="hint">选择规格后加载接口范围；不选表示全部接口。</div>
+            <label class="hint" id="tw-write-confirm-row" style="display:none;color:#b45309"><input id="tw-confirm-write" type="checkbox"> 我确认所选范围包含写接口，仅在授权测试环境执行，不会操作生产数据。</label>
+          </div>
           <div class="form-row"><label>白盒基线 commit</label><input id="tw-base" class="ipt" placeholder="分支名或 SHA，如 main / <base-sha>"></div>
           <div class="form-row"><label>白盒目标 commit</label><input id="tw-target" class="ipt" placeholder="分支名或 SHA，如 HEAD / <target-sha>"></div>
           <div class="hint">选中仓库且两项都填时，将自动在隔离 worktree 中做 git diff 分析并生成/执行单测；留空则使用内置 demo 仓库。</div>
@@ -410,6 +451,81 @@ const App = {
         </div>`;
     } catch (e) { el.innerHTML = `<div class="alert">${e.message}</div>`; }
   },
+  taskTypeChanged() {
+    const type = document.getElementById('tw-type')?.value || 'api';
+    const box = document.getElementById('tw-api-config');
+    if (box) box.style.display = ['api', 'orchestrator'].includes(type) ? '' : 'none';
+  },
+
+  async taskProjectChanged() {
+    const pid = +(document.getElementById('tw-proj')?.value || 0);
+    try {
+      const [specs, envs, auths] = await Promise.all([
+        this.api('/api/api-specs?project_id=' + pid),
+        this.api('/api/api-environments?project_id=' + pid),
+        this.api('/api/api-auth-credentials?project_id=' + pid),
+      ]);
+      const fill = (id, rows, allLabel, label) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerHTML = `<option value="0">${allLabel}</option>` + rows.map(x =>
+          `<option value="${x.id}">${this.esc(x.name)}${label === 'spec' ? ' (' + x.endpoint_count + ')' : ''}</option>`).join('');
+      };
+      fill('tw-spec', specs, '不使用规格（按任务默认）', 'spec');
+      fill('tw-env', envs, '手动 Base URL', 'env');
+      fill('tw-auth', auths, '不额外注入', 'auth');
+      const baseInput = document.getElementById('tw-base-url');
+      if (baseInput) baseInput.value = '';
+      const writeConfirm = document.getElementById('tw-confirm-write');
+      if (writeConfirm) writeConfirm.checked = false;
+      await this.taskSpecChanged();
+    } catch (e) { document.getElementById('tw-msg').textContent = '项目配置加载失败：' + e.message; }
+  },
+
+  async uploadTaskSpec() {
+    const pid = +(document.getElementById('tw-proj')?.value || 0);
+    const file = document.getElementById('tw-spec-file')?.files[0];
+    const msg = document.getElementById('tw-msg');
+    if (!file) { msg.textContent = '请先选择 OpenAPI JSON/YAML 文件'; return; }
+    try {
+      const spec = await this.api('/api/api-specs', { method: 'POST', body: JSON.stringify({
+        project_id: pid, source_type: 'upload', name: file.name, content: await file.text(),
+        import_endpoints: true }) });
+      await this.taskProjectChanged();
+      document.getElementById('tw-spec').value = String(spec.id);
+      await this.taskSpecChanged();
+      msg.textContent = `规格 #${spec.id} 已保存并选择`;
+    } catch (e) { msg.textContent = '规格上传失败：' + e.message; }
+  },
+
+  async taskSpecChanged() {
+    const id = +(document.getElementById('tw-spec')?.value || 0);
+    const box = document.getElementById('tw-endpoints');
+    if (!id || !box) {
+      if (box) box.textContent = '不使用规格；可手动填写 Base URL。';
+      this.taskWriteScopeChanged();
+      return;
+    }
+    try {
+      const spec = await this.api('/api/api-specs/' + id);
+      box.innerHTML = `<div style="max-height:160px;overflow:auto">${(spec.endpoints||[]).map(e =>
+        `<label style="display:block"><input class="tw-ep-check" type="checkbox" value="${this.esc(e.endpoint_id)}" data-method="${this.esc(e.method)}" checked onchange="App.taskWriteScopeChanged()"> ${this.esc(e.method)} ${this.esc(e.path)}</label>`).join('')}</div>`;
+      this.taskWriteScopeChanged();
+    } catch (e) { box.textContent = '接口范围加载失败：' + e.message; }
+  },
+
+  taskWriteScopeChanged() {
+    const row = document.getElementById('tw-write-confirm-row');
+    if (!row) return;
+    const hasWrite = [...document.querySelectorAll('.tw-ep-check:checked')]
+      .some(x => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(x.dataset.method));
+    row.style.display = hasWrite ? '' : 'none';
+    if (!hasWrite) {
+      const box = document.getElementById('tw-confirm-write');
+      if (box) box.checked = false;
+    }
+  },
+
   async submitTask() {
     const scope = [];
     if (document.getElementById('tw-s-api').checked) scope.push('api');
@@ -419,6 +535,20 @@ const App = {
     const target = (document.getElementById('tw-target').value||'').trim();
     const meta = {};
     if (base && target) { meta.base_commit = base; meta.target_commit = target; }
+    const specId = +(document.getElementById('tw-spec')?.value || 0);
+    if (specId) {
+      meta.spec_id = specId;
+      meta.environment_id = +(document.getElementById('tw-env')?.value || 0);
+      meta.auth_id = +(document.getElementById('tw-auth')?.value || 0);
+      meta.base_url = (document.getElementById('tw-base-url')?.value || '').trim();
+      meta.endpoint_keys = [...document.querySelectorAll('.tw-ep-check:checked')].map(x => x.value);
+      meta.confirm_write_scope = !!document.getElementById('tw-confirm-write')?.checked;
+      if (document.getElementById('tw-use-demo')?.checked) meta.use_demo_api = true;
+    } else if ((document.getElementById('tw-base-url')?.value || '').trim()) {
+      meta.base_url = document.getElementById('tw-base-url').value.trim();
+    } else {
+      meta.use_demo_api = document.getElementById('tw-use-demo')?.checked || false;
+    }
     const body = {
       project_id: +document.getElementById('tw-proj').value,
       repo_id: +document.getElementById('tw-repo').value || null,
@@ -429,12 +559,13 @@ const App = {
       meta,
       ...this.llmPayload(),
     };
-    const btn = event.target; btn.disabled = true; btn.textContent = '已提交…';
+    const btn = document.querySelector('button[onclick="App.submitTask()"]');
+    if (btn) { btn.disabled = true; btn.textContent = '已提交…'; }
     try {
       const t = await this.api('/api/tasks', { method:'POST', body:JSON.stringify(body) });
       document.getElementById('tw-msg').innerHTML = `任务 #${t.id} 已进入队列，<a class="link" href="#/task/${t.id}">查看执行详情 →</a>`;
     } catch (e) { document.getElementById('tw-msg').textContent = '提交失败：' + e.message; }
-    btn.disabled = false; btn.textContent = '提交任务（异步执行）';
+    if (btn) { btn.disabled = false; btn.textContent = '提交任务（异步执行）'; }
   },
 
   /* ============ 任务详情 ============ */

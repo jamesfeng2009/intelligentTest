@@ -50,7 +50,8 @@ def main() -> None:
     st2 = local.status(rid2)
     check("browser_replay 分发结构化",
           st2["run_id"] == rid2 and st2["driver"] == "local"
-          and st2["status"] in {"ok", "simulated", "skipped", "degraded", "error", "blocked"},
+          and st2["status"] in {"ok", "passed", "failed", "timeout", "simulated", "skipped",
+                                "degraded", "error", "blocked"},
           str(st2))
 
     # ---------- B. K8sJobExecutor 渲染 ----------

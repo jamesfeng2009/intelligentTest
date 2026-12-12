@@ -41,7 +41,7 @@ def main() -> int:
 
     from web.app import app  # noqa: E402
     from web.db import SessionLocal  # noqa: E402
-    from web.models import RefreshToken  # noqa: E402
+    from web import models as m  # noqa: E402
 
     with TestClient(app) as client:
         # ---------- 1) 登录 ----------
@@ -80,7 +80,7 @@ def main() -> int:
         # DB 只存哈希：refresh_tokens 表中无任何一行 token_hash 等于明文 refresh
         db = SessionLocal()
         try:
-            rows = db.query(RefreshToken).all()
+            rows = db.query(m.RefreshToken).all()
             hashes = {row.token_hash for row in rows}
             check("refresh_tokens 表非空", len(rows) >= 2, f"rows={len(rows)}")
             check("DB 不存 refresh 明文",
@@ -131,27 +131,34 @@ def main() -> int:
               f"got {ep.status_code} {list(ep.json().keys()) if ep.status_code==200 else ep.text[:120]}")
 
         # ---------- 3) 多人评审 ----------
+        with SessionLocal() as db:
+            project = m.Project(name="ENTERPRISE-REVIEW")
+            db.add(project); db.flush()
+            case = m.TestCase(project_id=project.id, title="ENTERPRISE-COMMENT",
+                              case_type="functional", status="draft")
+            db.add(case); db.commit()
+            review_case_id = case.id
         tpls = client.get("/api/review-comments/templates", headers=H)
         check("模板列表含 3 个", tpls.status_code == 200 and len(tpls.json().get("items", [])) == 3,
               f"got {tpls.status_code}")
 
         c1 = client.post("/api/review-comments", headers=H,
-                        json={"case_id": 1001, "case_type": "functional", "content": "主流程覆盖不完整，补一条异常分支"})
+                        json={"case_id": review_case_id, "case_type": "functional", "content": "主流程覆盖不完整，补一条异常分支"})
         check("发表顶级评论 201", c1.status_code == 201, f"got {c1.status_code} {c1.text[:120]}")
         top_id = c1.json().get("id")
 
         c2 = client.post("/api/review-comments", headers=H,
-                        json={"case_id": 1001, "case_type": "functional", "parent_id": top_id,
+                        json={"case_id": review_case_id, "case_type": "functional", "parent_id": top_id,
                               "content": "已补充，见 commit a1b2c3"})
         check("回复评论(parent_id) 201", c2.status_code == 201, f"got {c2.status_code}")
 
         # 带模板无正文 → 自动生成检查项
         c3 = client.post("/api/review-comments", headers=H,
-                        json={"case_id": 1001, "case_type": "functional", "template_type": "functional"})
+                        json={"case_id": review_case_id, "case_type": "functional", "template_type": "functional"})
         check("模板自动生成检查项", c3.status_code == 201 and "评审检查项" in c3.json().get("content", ""),
               f"got {c3.status_code}")
 
-        lstc = client.get("/api/review-comments?case_id=1001&case_type=functional", headers=H)
+        lstc = client.get(f"/api/review-comments?case_id={review_case_id}&case_type=functional", headers=H)
         tree = lstc.json().get("tree", [])
         check("评论树含 2 个根", len(tree) == 2, f"roots={len(tree)}")
         top_node = next((x for x in tree if x["id"] == top_id), None)
@@ -160,7 +167,7 @@ def main() -> int:
 
         # 越权回复不存在父评论 → 422
         bad = client.post("/api/review-comments", headers=H,
-                         json={"case_id": 1001, "case_type": "functional", "parent_id": 999999, "content": "x"})
+                         json={"case_id": review_case_id, "case_type": "functional", "parent_id": 999999, "content": "x"})
         check("回复不存在父评论被拒(422)", bad.status_code == 422, f"got {bad.status_code}")
 
     print("=" * 60)
